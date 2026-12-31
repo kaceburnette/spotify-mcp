@@ -32,13 +32,20 @@ function saveTokens(t) { fs.writeFileSync(TOKEN_PATH, JSON.stringify(t, null, 2)
 const config = loadConfig();
 let _token = { accessToken: null, refreshToken: null, expiresAt: 0 };
 
-async function ensureToken() {
+let refreshing;
+async function ensureToken(rejectedToken) {
+  if (refreshing) return refreshing;
+  refreshing = refreshIfNeeded(rejectedToken);
+  try { await refreshing; } finally { refreshing = null; }
+}
+
+async function refreshIfNeeded(rejectedToken) {
   const saved = loadTokens();
   _token.refreshToken = saved.refreshToken;
   _token.accessToken  = saved.accessToken;
   _token.expiresAt    = saved.expiresAt;
 
-  if (Date.now() > _token.expiresAt - 300_000) {
+  if ((rejectedToken && rejectedToken === saved.accessToken) || Date.now() > _token.expiresAt - 300_000) {
     const res = await fetch('https://accounts.spotify.com/api/token', {
       method: 'POST',
       headers: {
@@ -56,7 +63,12 @@ async function ensureToken() {
   }
 }
 
+let retryAfterTime = 0;
 async function spotifyFetch(endpoint, { method = 'GET', body, query } = {}) {
+  const wait = Math.ceil((retryAfterTime - Date.now()) / 1000);
+  if (wait > 0) {
+    throw Object.assign(new Error(`Spotify 429: Retry after ${wait}s.`), { status: 429 });
+  }
   await ensureToken();
   let url = `https://api.spotify.com/v1${endpoint}`;
   if (query) {
@@ -70,15 +82,29 @@ async function spotifyFetch(endpoint, { method = 'GET', body, query } = {}) {
   };
   if (body !== undefined) opts.body = JSON.stringify(body);
 
+  const sentToken = _token.accessToken;
   let res = await fetch(url, opts);
   if (res.status === 401) {
-    _token.expiresAt = 0;
-    await ensureToken();
+    await ensureToken(sentToken);
     opts.headers.Authorization = `Bearer ${_token.accessToken}`;
     res = await fetch(url, opts);
   }
   if (res.status === 204 || res.status === 202) return null;
-  if (!res.ok) { const msg = await res.text().catch(() => ''); throw new Error(`Spotify ${res.status}: ${msg}`); }
+  if (!res.ok) {
+    const msg = await res.text().catch(() => '');
+    const retryAfter = res.headers.get('retry-after');
+    let detail = msg;
+    if (res.status === 429) {
+      const reason = msg.includes('QUOTA_EXCEEDED') ? 'API quota exceeded' : 'Rate limited';
+      if (retryAfter && Number.isFinite(Number(retryAfter))) {
+        retryAfterTime = Math.max(retryAfterTime, Date.now() + Number(retryAfter) * 1000);
+      }
+      detail = retryAfter ? `${reason}. Retry after ${retryAfter}s.` : reason;
+    }
+    const error = new Error(`Spotify ${res.status}: ${detail}`);
+    error.status = res.status;
+    throw error;
+  }
   const text = await res.text();
   if (!text) return null;
   try { return JSON.parse(text); } catch { return null; }
@@ -201,53 +227,75 @@ async function activateDevice() {
 // Returns the device id if successful, null otherwise.
 async function wakeSpotify({ timeoutMs = 12000 } = {}) {
   // Already have a device? Just activate it.
-  const existing = await activateDevice().catch(() => null);
+  const existing = await activateDevice();
   if (existing) return existing;
 
-  // Try to launch the app locally
-  try {
-    if (process.platform === 'darwin') {
-      spawn('open', ['-a', 'Spotify'], { detached: true, stdio: 'ignore' }).unref();
-    } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', 'spotify:'], { detached: true, stdio: 'ignore' }).unref();
-    } else {
-      spawn('xdg-open', ['spotify:'], { detached: true, stdio: 'ignore' }).unref();
-    }
-  } catch (_) {}
+  // Report launcher failures through MCP instead of an uncaught child error.
+  let launcherError;
+  const launch = (command, args) => {
+    const child = spawn(command, args, { detached: true, stdio: 'ignore' });
+    child.on('error', err => { launcherError = err; });
+    child.unref();
+  };
+  if (process.platform === 'darwin') launch('open', ['-a', 'Spotify']);
+  else if (process.platform === 'win32') launch('cmd', ['/c', 'start', 'spotify:']);
+  else launch('xdg-open', ['spotify:']);
 
   // Poll for a device to appear
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 1500));
-    const id = await activateDevice().catch(() => null);
+    const id = await activateDevice();
     if (id) return id;
+    if (launcherError) throw new Error(`Open Spotify manually. Local launcher failed (${launcherError.code}).`);
   }
   return null;
 }
 
+function playlistTracks(data) {
+  return (data?.items ?? []).map(row => row?.item ?? row?.track)
+    .filter(t => t?.id && t.uri && (!t.type || t.type === 'track'));
+}
+
+function eligible(t) {
+  return t?.id && t.uri && !t.is_local && t.is_playable !== false && !isBlacklisted(t);
+}
+
+// Editorial playlists can appear in search but return 404 on item lookup.
+async function moodTracks(keyword, exclude = new Set()) {
+  const result = await spotifyFetch('/search', { query: { q: keyword, type: 'playlist', limit: 5 } });
+  const playlists = (result?.playlists?.items ?? []).filter(p => p?.id && p.owner?.id !== 'spotify');
+  const accept = t => eligible(t) && !exclude.has(t.id);
+  for (const pl of shuffle(playlists.slice(0, 3))) {
+    const total = pl.items?.total ?? pl.tracks?.total ?? 0;
+    const offset = Math.floor(Math.random() * Math.max(1, total - 25 + 1));
+    try {
+      const page = await spotifyFetch(`/playlists/${pl.id}/items`, { query: { limit: 25, offset } });
+      const tracks = playlistTracks(page).filter(accept);
+      if (tracks.length) return tracks;
+    } catch (err) {
+      if (![403, 404].includes(err.status)) throw err;
+    }
+  }
+  const fallback = await spotifyFetch('/search', { query: { q: keyword, type: 'track', limit: 10 } });
+  return (fallback?.tracks?.items ?? []).filter(accept);
+}
+
 async function playMood(mood) {
   const profile = MOOD_PROFILES[mood];
-  if (!profile) return null;
-
-  const deviceId = (await activateDevice()) ?? (await wakeSpotify());
-  const query = deviceId ? { device_id: deviceId } : {};
-
-  // First track: always mood-matched from playlist search (not personal history)
-  const keyword = profile.keywords[Math.floor(Math.random() * profile.keywords.length)];
-  const sr = await spotifyFetch('/search', { query: { q: keyword, type: 'playlist', limit: 5 } });
-  const playlists = (sr?.playlists?.items ?? []).filter(p => p?.id);
-  let firstTrack = null;
-  if (playlists.length) {
-    const pl = playlists[Math.floor(Math.random() * Math.min(playlists.length, 3))];
-    const offset = Math.floor(Math.random() * 30);
-    const pr = await spotifyFetch(`/playlists/${pl.id}/items`, { query: { limit: 20, offset } });
-    const candidates = (pr?.items ?? []).map(i => i?.track).filter(t => t?.id && !isBlacklisted(t));
-    if (candidates.length) firstTrack = candidates[Math.floor(Math.random() * candidates.length)];
+  let firstTrack;
+  for (const keyword of shuffle([...profile.keywords])) {
+    const candidates = await moodTracks(keyword, state.seenTrackIds);
+    if (candidates.length) {
+      firstTrack = candidates[Math.floor(Math.random() * candidates.length)];
+      break;
+    }
   }
-  if (!firstTrack) return null;
+  if (!firstTrack) throw new Error(`No unplayed tracks found for ${mood}. Try another mood or clear_session.`);
 
-  // Flush old queue first so garbage doesn't leak through
-  await flushQueue();
+  const deviceId = await wakeSpotify();
+  if (!deviceId) throw new Error('No active Spotify device. Open Spotify and try again.');
+  const query = { device_id: deviceId };
 
   // Play the mood-matched opener
   try {
@@ -259,15 +307,17 @@ async function playMood(mood) {
     throw err;
   }
 
-  // Fill queue with personal + mood tracks in background
-  setImmediate(async () => {
-    const tracks = await discoverTracks(20);
-    for (const track of tracks) {
-      await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri: track.uri } }).catch(() => {});
-    }
-    updateSeeds([firstTrack, ...tracks]);
-    await ensureQueueDepth().catch(() => {});
-  });
+  // Commit only after Spotify accepts playback. Mark the opener before discovery.
+  const previousMood = state.mood;
+  const previousStart = state.moodSetAt;
+  state.mood = mood;
+  state.moodSetAt = new Date().toISOString();
+  state.tracksQueued = 0;
+  updateSeeds([firstTrack]);
+  if (previousMood && previousMood !== mood) {
+    setImmediate(() => journalPreviousSession(previousMood, previousStart));
+  }
+  resumeRefills();
 
   return {
     now_playing: { name: firstTrack.name, artist: firstTrack.artists?.map(a => a.name).join(', ') }
@@ -301,62 +351,32 @@ function updateSeeds(tracks) {
   saveState();
 }
 
-async function discoverTracks(count = 15) {
-  const moodActive = !!(state.mood && MOOD_PROFILES[state.mood]);
-  const personalPool = new Map();
-  const moodPool = new Map();
-
-  const addTo = (pool) => (tracks) => {
-    for (const t of (tracks ?? [])) {
-      if (t?.id && !state.seenTrackIds.has(t.id) && !pool.has(t.id) && !isBlacklisted(t)) {
-        pool.set(t.id, t);
-      }
+async function discoverTracks(count, exclude) {
+  const pool = new Map();
+  function add(tracks) {
+    for (const t of tracks ?? []) {
+      if (eligible(t) && !exclude.has(t.id)) pool.set(t.id, t);
     }
-  };
-
-  // Personal tracks — always fetch but cap contribution when mood is active
-  await Promise.allSettled([
-    spotifyFetch('/me/top/tracks', { query: { time_range: 'short_term',  limit: 50 } }).then(r => addTo(personalPool)(r?.items)),
-    spotifyFetch('/me/top/tracks', { query: { time_range: 'medium_term', limit: 50 } }).then(r => addTo(personalPool)(r?.items)),
-  ]);
-
-  // Top artist catalogs — skip when mood is active to avoid history dominating
-  if (!moodActive) {
-    try {
-      const r = await spotifyFetch('/me/top/artists', { query: { time_range: 'short_term', limit: 15 } });
-      if (r?.items?.length) {
-        await Promise.allSettled(
-          shuffle([...r.items]).slice(0, 3).map(a =>
-            spotifyFetch('/search', { query: { q: `artist:${a.name}`, type: 'track', limit: 10 } }).then(r => addTo(personalPool)(r?.tracks?.items))
-          )
-        );
-      }
-    } catch (_) {}
   }
 
-  // Mood-keyed playlist search — primary source when mood is active
-  if (moodActive) {
-    const kws = shuffle([...MOOD_PROFILES[state.mood].keywords]).slice(0, 4);
-    await Promise.allSettled(kws.map(async (kw) => {
-      try {
-        const sr = await spotifyFetch('/search', { query: { q: kw, type: 'playlist', limit: 5 } });
-        const playlists = (sr?.playlists?.items ?? []).filter(p => p?.id);
-        if (!playlists.length) return;
-        const pl    = playlists[Math.floor(Math.random() * playlists.length)];
-        const total = pl.tracks?.total ?? 100;
-        const offset = Math.max(0, Math.floor(Math.random() * Math.max(1, total - 25)));
-        const pr = await spotifyFetch(`/playlists/${pl.id}/items`, { query: { limit: 25, offset } });
-        addTo(moodPool)((pr?.items ?? []).map(i => i?.track).filter(t => t?.id));
-      } catch (_) {}
-    }));
+  const profile = MOOD_PROFILES[state.mood];
+  if (profile) {
+    for (const kw of shuffle([...profile.keywords]).slice(0, 4)) {
+      add(await moodTracks(kw, exclude));
+      if (pool.size >= count) break;
+    }
+  } else {
+    for (const time_range of ['short_term', 'medium_term']) {
+      const data = await spotifyFetch('/me/top/tracks', { query: { time_range, limit: 50 } });
+      add(data?.items);
+    }
+    const artists = await spotifyFetch('/me/top/artists', { query: { time_range: 'short_term', limit: 15 } });
+    for (const artist of shuffle(artists?.items ?? []).slice(0, 3)) {
+      const data = await spotifyFetch('/search', { query: { q: `artist:${artist.name}`, type: 'track', limit: 10 } });
+      add(data?.tracks?.items);
+    }
   }
-
-  if (moodActive) {
-    // Mood is active: pure mood-matched tracks, no personal history
-    return shuffle([...moodPool.values()]).slice(0, count);
-  }
-
-  return shuffle([...personalPool.values()]).slice(0, count);
+  return shuffle([...pool.values()]).slice(0, count);
 }
 
 // --- Queue Manager ---
@@ -364,46 +384,77 @@ async function discoverTracks(count = 15) {
 const MIN_QUEUE_DEPTH   = 5;
 const QUEUE_REFILL_COUNT = 15;
 
+// Serialize background refills with explicit changes. A clear cancels a pending refill.
+let queueTail = Promise.resolve();
+let refillsPaused = false;
+let refillPending = false;
+function withQueue(task) {
+  const result = queueTail.then(task);
+  queueTail = result.catch(() => {});
+  return result;
+}
+
+async function readQueue() {
+  const data = await spotifyFetch('/me/player/queue');
+  if (!Array.isArray(data?.queue)) throw new Error('Spotify did not return a verifiable queue.');
+  return data;
+}
+
+function queueSignature(queue) {
+  return queue.map(t => t?.uri ?? t?.id).join(',');
+}
+
+// Spotify exposes skip, but no clear operation or manual/context distinction.
 async function flushQueue() {
-  // Spotify's GET /queue caps at ~20 returned tracks even if more are queued.
-  // Loop: skip a batch, recheck depth, repeat until empty (capped at 50 total skips).
+  let skipped = 0;
   try {
-    let totalSkipped = 0;
-    while (totalSkipped < 50) {
-      const data = await spotifyFetch('/me/player/queue');
-      const depth = (data?.queue ?? []).length;
-      if (depth === 0) return;
-      const batch = Math.min(depth, 10);
-      for (let i = 0; i < batch; i++) {
-        await spotifyFetch('/me/player/next', { method: 'POST' }).catch(() => {});
-        await new Promise(r => setTimeout(r, 200));
-        totalSkipped++;
+    let { queue } = await readQueue();
+    const limit = 50;
+    while (queue.length && skipped < limit) {
+      await spotifyFetch('/me/player/next', { method: 'POST' });
+      skipped++;
+      const before = queueSignature(queue);
+      for (let poll = 0; poll < 3; poll++) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+        ({ queue } = await readQueue());
+        if (queueSignature(queue) !== before) break;
+      }
+      if (queue.length && queueSignature(queue) === before) {
+        throw new Error('Queue did not advance.');
       }
     }
-  } catch (_) {}
+    if (queue.length) throw new Error(`Skip limit reached with ${queue.length} visible items remaining.`);
+    return skipped;
+  } catch (err) {
+    throw new Error(`Queue clear unconfirmed after ${skipped} skip(s). ${err.message}`);
+  }
 }
 
 async function ensureQueueDepth() {
-  try {
-    const data  = await spotifyFetch('/me/player/queue');
-    const depth = (data?.queue ?? []).length;
-    if (depth >= MIN_QUEUE_DEPTH) return { refilled: false, depth };
-
-    const tracks = await discoverTracks(QUEUE_REFILL_COUNT);
-    let added = 0;
-    for (const t of tracks) {
-      try {
-        await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri: t.uri } });
-        added++;
-        state.tracksQueued++;
-        updateSeeds([t]);
-      } catch (_) {}
-    }
-    saveState();
-    return { refilled: true, added, depth: depth + added };
-  } catch (err) {
-    return { refilled: false, error: err.message };
+  if (refillsPaused) return;
+  const { queue, currently_playing } = await readQueue();
+  if (currently_playing?.type === 'episode' || queue.length >= MIN_QUEUE_DEPTH) return;
+  const exclude = new Set([...state.seenTrackIds, currently_playing?.id, ...queue.map(t => t?.id)]);
+  const tracks = await discoverTracks(QUEUE_REFILL_COUNT, exclude);
+  for (const track of tracks) {
+    if (refillsPaused) break;
+    await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri: track.uri } });
+    state.tracksQueued++;
+    updateSeeds([track]);
   }
+}
+
+function scheduleRefill() {
+  if (refillPending || refillsPaused) return;
+  refillPending = true;
+  withQueue(ensureQueueDepth)
+    .catch(err => console.error('Spotify queue refill failed:', err.message))
+    .finally(() => { refillPending = false; });
+}
+
+function resumeRefills() {
+  refillsPaused = false;
+  scheduleRefill();
 }
 
 // --- Vibe Detection ---
@@ -536,61 +587,38 @@ function createServer() {
 server.tool('set_mood',
   'Set the listening mood. Call this based on session context — what the user is doing, their energy, what they said. Mood persists across restarts. Available: grind, focus, lock_in, hype, workout, pump_up, chill, relax, wind_down, sad, in_my_feels, angry, night_drive, creative, background, confident.',
   { mood: z.enum(Object.keys(MOOD_PROFILES)).describe('Mood label') },
-  async ({ mood }) => {
-    const previousMood = state.mood; const previousStart = state.moodSetAt;
-    if (previousMood && previousMood !== mood) {
-      setImmediate(() => journalPreviousSession(previousMood, previousStart));
-    }
-    state.mood = mood; state.moodSetAt = new Date().toISOString(); state.tracksQueued = 0;
-    saveState();
-    let playing = null;
-    try { playing = await playMood(mood); } catch (_) {}
-    return { content: [{ type: 'text', text: JSON.stringify({ mood, energy: MOOD_PROFILES[mood].energy, setAt: state.moodSetAt, ...(playing ?? {}) }, null, 2) }] };
-  }
+  async ({ mood }) => withQueue(async () => {
+    const playing = await playMood(mood);
+    const result = { mood, energy: MOOD_PROFILES[mood].energy, setAt: state.moodSetAt, ...playing };
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  })
 );
 
 server.tool('get_mood', 'Get current mood state and queue depth.', {}, async () => {
-  let queueDepth = 0;
-  try { queueDepth = ((await spotifyFetch('/me/player/queue'))?.queue ?? []).length; } catch (_) {}
+  let queueDepth = null;
+  try { queueDepth = (await readQueue()).queue.length; } catch (_) {}
   return { content: [{ type: 'text', text: JSON.stringify({ mood: state.mood ?? 'none', energy: state.mood ? MOOD_PROFILES[state.mood]?.energy : null, setAt: state.moodSetAt, tracksQueued: state.tracksQueued, queueDepth, seenTracks: state.seenTrackIds.size }, null, 2) }] };
 });
 
 server.tool('detect_vibe',
-  'Analyze session context, set the mood, and start playing matching music. Call this at session start and whenever the vibe shifts. Always auto-applies and plays — no need to call set_mood or play separately.',
+  'Analyze session context, set the mood, and start playing matching music. Call this at session start and whenever the vibe shifts. Pass auto_apply=false for a preview without playback.',
   {
     context:    z.string().describe('Description of current session: task, energy, time, what user said'),
     auto_apply: z.boolean().default(true).describe('Automatically apply mood and start playing (default true)'),
   },
   async ({ context, auto_apply }) => {
     const { recommended, scores } = detectMood(context);
-    const previousMood = state.mood;
-    const previousStart = state.moodSetAt;
-
+    const result = { recommended_mood: recommended, auto_applied: false, energy: MOOD_PROFILES[recommended]?.energy, scores };
+    if (!auto_apply) result.context_received = context;
     if (auto_apply) {
-      if (previousMood && previousMood !== recommended) {
-        setImmediate(() => journalPreviousSession(previousMood, previousStart));
+      try {
+        const playing = await withQueue(() => playMood(recommended));
+        Object.assign(result, playing, { auto_applied: true });
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify({ ...result, error: err.message }, null, 2) }] };
       }
-      state.mood = recommended; state.moodSetAt = new Date().toISOString(); state.tracksQueued = 0;
-      saveState();
-
-      // Check if anything is currently playing
-      let isPlaying = false;
-      try {
-        const current = await spotifyFetch('/me/player');
-        isPlaying = current?.is_playing === true;
-      } catch (_) {}
-
-      try {
-        const playing = await playMood(recommended);
-        if (playing) {
-          return { content: [{ type: 'text', text: JSON.stringify({ recommended_mood: recommended, auto_applied: true, energy: MOOD_PROFILES[recommended]?.energy, ...playing, scores }, null, 2) }] };
-        }
-      } catch (_) {}
-
-      setImmediate(() => ensureQueueDepth().catch(() => {}));
     }
-
-    return { content: [{ type: 'text', text: JSON.stringify({ recommended_mood: recommended, auto_applied: auto_apply, energy: MOOD_PROFILES[recommended]?.energy, scores, context_received: context }, null, 2) }] };
+    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 );
 
@@ -657,10 +685,9 @@ server.tool('get_current_track', 'Get currently playing track and playback state
 server.tool('play',
   'Resume playback or play a specific URI. Auto-fills the queue with mood-matched tracks.',
   { uri: z.string().optional().describe('Spotify URI (track, album, playlist). Omit to resume.'), device_id: z.string().optional() },
-  async ({ uri, device_id }) => {
+  async ({ uri, device_id }) => withQueue(async () => {
     const body = {}; const query = device_id ? { device_id } : {};
     if (uri) { if (uri.includes(':track:')) body.uris = [uri]; else body.context_uri = uri; }
-    if (uri?.includes(':track:')) await flushQueue();
     try {
       await spotifyFetch('/me/player/play', { method: 'PUT', body: Object.keys(body).length ? body : undefined, query });
     } catch (err) {
@@ -674,9 +701,10 @@ server.tool('play',
         }
       } else throw err;
     }
-    setImmediate(() => ensureQueueDepth().catch(() => {}));
+    if (uri?.startsWith('spotify:track:')) updateSeeds([{ id: uri.split(':').pop() }]);
+    resumeRefills();
     return { content: [{ type: 'text', text: uri ? `Playing: ${uri}` : 'Resumed' }] };
-  }
+  })
 );
 
 server.tool('pause', 'Pause playback.', {}, async () => {
@@ -684,7 +712,7 @@ server.tool('pause', 'Pause playback.', {}, async () => {
   return { content: [{ type: 'text', text: 'Paused' }] };
 });
 
-server.tool('next_track', 'Skip to next track. Auto-refills queue if running low. Tracks skipped within 30s twice get auto-blacklisted.', {}, async () => {
+server.tool('next_track', 'Skip to next track. Auto-refills queue if running low. Tracks skipped within 30s twice get auto-blacklisted.', {}, () => withQueue(async () => {
   const before = await spotifyFetch('/me/player');
   const beforeId = before?.item?.id;
   const beforeProgress = before?.progress_ms ?? 0;
@@ -709,12 +737,12 @@ server.tool('next_track', 'Skip to next track. Auto-refills queue if running low
     if (result?.item?.id && result.item.id !== beforeId) break;
   }
   if (result?.item) updateSeeds([result.item]);
-  setImmediate(() => ensureQueueDepth().catch(() => {}));
+  resumeRefills();
   const out = fmtPlayback(result);
   return { content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] };
-});
+}));
 
-server.tool('previous_track', 'Go to previous track.', {}, async () => {
+server.tool('previous_track', 'Go to previous track.', {}, () => withQueue(async () => {
   const before = await spotifyFetch('/me/player');
   const beforeId = before?.item?.id;
   await spotifyFetch('/me/player/previous', { method: 'POST' });
@@ -726,37 +754,48 @@ server.tool('previous_track', 'Go to previous track.', {}, async () => {
   }
   if (result?.item) updateSeeds([result.item]);
   return { content: [{ type: 'text', text: JSON.stringify(fmtPlayback(result), null, 2) }] };
-});
+}));
 
 server.tool('set_volume',   'Set volume 0-100.',        { volume: z.number().min(0).max(100) }, async ({ volume }) => { await spotifyFetch('/me/player/volume',  { method: 'PUT', query: { volume_percent: volume } }); return { content: [{ type: 'text', text: `Volume: ${volume}%` }] }; });
 server.tool('toggle_shuffle','Enable or disable shuffle.',{ enabled: z.boolean() },             async ({ enabled }) => { await spotifyFetch('/me/player/shuffle', { method: 'PUT', query: { state: enabled } });         return { content: [{ type: 'text', text: `Shuffle: ${enabled ? 'on' : 'off'}` }] }; });
 server.tool('set_repeat',   'Set repeat mode.',          { mode: z.enum(['off', 'track', 'context']) }, async ({ mode }) => { await spotifyFetch('/me/player/repeat', { method: 'PUT', query: { state: mode } }); return { content: [{ type: 'text', text: `Repeat: ${mode}` }] }; });
 server.tool('seek',         'Seek to position in seconds.',{ position_seconds: z.number().min(0) }, async ({ position_seconds }) => { await spotifyFetch('/me/player/seek', { method: 'PUT', query: { position_ms: Math.round(position_seconds * 1000) } }); return { content: [{ type: 'text', text: `Seeked to ${fmtMs(position_seconds * 1000)}` }] }; });
-server.tool('add_to_queue', 'Add a track URI to the queue.', { uri: z.string() }, async ({ uri }) => { await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri } }); return { content: [{ type: 'text', text: `Queued: ${uri}` }] }; });
+server.tool('add_to_queue', 'Add a track URI to the queue.', { uri: z.string() }, ({ uri }) => withQueue(async () => {
+  await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri } });
+  return { content: [{ type: 'text', text: `Queued: ${uri}` }] };
+}));
 
 server.tool('clear_queue',
-  'Clear the manually-added queue by skipping through every queued track. Use when leftover queue from an earlier session is interfering with current playback.',
+  'Skip up to 50 upcoming items, including album or playlist tracks. Changes playback. Pauses automatic refills until play, next_track or a mood change.',
   {},
   async () => {
-    await flushQueue();
-    return { content: [{ type: 'text', text: 'Queue cleared' }] };
+    refillsPaused = true; // Stop an active refill before waiting for the queue lock.
+    return withQueue(async () => {
+      refillsPaused = true; // A preceding play request may have resumed refills.
+      const skipped = await flushQueue();
+      return { content: [{ type: 'text', text: `Queue cleared. Skipped ${skipped} item(s).` }] };
+    });
   }
 );
 
 server.tool('queue_many',
   'Add multiple track URIs to the queue in order. Use this instead of calling add_to_queue in a loop — one tool call queues the whole set.',
   { uris: z.array(z.string()).min(1).max(100).describe('Track URIs in playback order') },
-  async ({ uris }) => {
+  ({ uris }) => withQueue(async () => {
     let added = 0;
     const failed = [];
     for (const uri of uris) {
       try {
         await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri } });
         added++;
-      } catch (err) { failed.push({ uri, error: err.message }); }
+      } catch (err) {
+        failed.push({ uri, error: err.message });
+        if (err.status === 429) break;
+      }
     }
-    return { content: [{ type: 'text', text: JSON.stringify({ queued: added, failed: failed.length, errors: failed.slice(0, 3) }, null, 2) }] };
-  }
+    const result = { queued: added, failed: failed.length, unattempted: uris.length - added - failed.length, errors: failed.slice(0, 3) };
+    return { isError: added === 0, content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+  })
 );
 
 server.tool('fade_volume',
@@ -814,22 +853,28 @@ server.tool('wake_spotify',
 server.tool('search', 'Search tracks, artists, albums, or playlists. Optional year_min/year_max filters by release year (e.g. 2023-2024).', {
   query: z.string(),
   type: z.enum(['track', 'artist', 'album', 'playlist']).default('track'),
-  limit: z.number().min(1).max(10).default(10),
+  limit: z.number().int().min(1).max(10).default(10),
+  best_match: z.boolean().default(false).describe('Put Spotify’s best match first without duplicating it.'),
   year_min: z.number().optional().describe('Earliest release year, e.g. 2023'),
   year_max: z.number().optional().describe('Latest release year, e.g. 2024'),
-}, async ({ query, type, limit, year_min, year_max }) => {
+}, async ({ query, type, limit, best_match, year_min, year_max }) => {
   let q = query;
   if (year_min || year_max) {
     const lo = year_min || 0;
     const hi = year_max || new Date().getFullYear();
     q += ` year:${lo}-${hi}`;
   }
-  const data = await spotifyFetch('/search', { query: { q, type, limit } });
-  let items = [];
-  if (type === 'track')    items = (data?.tracks?.items    ?? []).map(fmtTrackSlim);
-  else if (type === 'artist')   items = (data?.artists?.items  ?? []).map(a => ({ name: a.name, uri: a.uri }));
-  else if (type === 'album')    items = (data?.albums?.items   ?? []).map(a => ({ name: a.name, artist: a.artists?.map(ar => ar.name).join(', '), uri: a.uri }));
-  else if (type === 'playlist') items = (data?.playlists?.items ?? []).filter(p => p).map(p => ({ name: p.name, uri: p.uri }));
+  const data = await spotifyFetch('/search', { query: { q, type, limit, best_match } });
+  let results = (data?.[type + 's']?.items ?? []).filter(Boolean);
+  const best = best_match && data?.best_match?.items?.[0];
+  if (best && best.type === type) {
+    results = [best, ...results.filter(item => item.uri !== best.uri)].slice(0, limit);
+  }
+  const items = results.map(item => {
+    if (type === 'track') return fmtTrackSlim(item);
+    if (type === 'album') return { name: item.name, artist: item.artists?.map(ar => ar.name).join(', '), uri: item.uri };
+    return { name: item.name, uri: item.uri };
+  });
   return { content: [{ type: 'text', text: JSON.stringify(items) }] };
 });
 
@@ -841,7 +886,7 @@ server.tool('get_playlists', 'Get your playlists.', { limit: z.number().min(1).m
 server.tool('get_playlist_tracks', 'Get tracks in a playlist.', { playlist_id: z.string(), limit: z.number().min(1).max(50).default(30) }, async ({ playlist_id, limit }) => {
   const id = playlist_id.includes(':') ? playlist_id.split(':').pop() : playlist_id;
   const data = await spotifyFetch(`/playlists/${id}/items`, { query: { limit } });
-  return { content: [{ type: 'text', text: JSON.stringify((data?.items ?? []).filter(i => i?.track).map(i => fmtTrackSlim(i.track))) }] };
+  return { content: [{ type: 'text', text: JSON.stringify(playlistTracks(data).map(fmtTrackSlim)) }] };
 });
 
 server.tool('create_playlist', 'Create a new playlist.', { name: z.string(), description: z.string().optional(), public: z.boolean().default(false) }, async ({ name, description, public: pub }) => {
@@ -849,7 +894,7 @@ server.tool('create_playlist', 'Create a new playlist.', { name: z.string(), des
   return { content: [{ type: 'text', text: JSON.stringify({ name: data.name, uri: data.uri, url: data.external_urls?.spotify }, null, 2) }] };
 });
 
-server.tool('add_to_playlist', 'Add track URIs to a playlist.', { playlist_id: z.string(), uris: z.array(z.string()) }, async ({ playlist_id, uris }) => {
+server.tool('add_to_playlist', 'Add up to 100 track URIs to a playlist.', { playlist_id: z.string(), uris: z.array(z.string()).min(1).max(100) }, async ({ playlist_id, uris }) => {
   const id = playlist_id.includes(':') ? playlist_id.split(':').pop() : playlist_id;
   await spotifyFetch(`/playlists/${id}/items`, { method: 'POST', body: { uris } });
   return { content: [{ type: 'text', text: `Added ${uris.length} track(s)` }] };
@@ -860,7 +905,7 @@ server.tool('remove_from_playlist',
   { playlist_id: z.string(), uris: z.array(z.string()).min(1).max(100) },
   async ({ playlist_id, uris }) => {
     const id = playlist_id.includes(':') ? playlist_id.split(':').pop() : playlist_id;
-    await spotifyFetch(`/playlists/${id}/tracks`, { method: 'DELETE', body: { tracks: uris.map(u => ({ uri: u })) } });
+    await spotifyFetch(`/playlists/${id}/items`, { method: 'DELETE', body: { items: uris.map(u => ({ uri: u })) } });
     return { content: [{ type: 'text', text: `Removed ${uris.length} track(s)` }] };
   }
 );
@@ -870,18 +915,18 @@ server.tool('clear_playlist',
   { playlist_id: z.string() },
   async ({ playlist_id }) => {
     const id = playlist_id.includes(':') ? playlist_id.split(':').pop() : playlist_id;
-    await spotifyFetch(`/playlists/${id}/tracks`, { method: 'PUT', body: { uris: [] } });
+    await spotifyFetch(`/playlists/${id}/items`, { method: 'PUT', body: { uris: [] } });
     return { content: [{ type: 'text', text: 'Playlist cleared' }] };
   }
 );
 
 server.tool('delete_playlist',
-  'Delete a playlist (Spotify API quirk: this unfollows your own playlist, which removes it from your library).',
-  { playlist_id: z.string() },
+  'Remove a playlist from your library. Other users can still access it.',
+  { playlist_id: z.string().regex(/^(spotify:playlist:)?[a-zA-Z0-9]+$/) },
   async ({ playlist_id }) => {
     const id = playlist_id.includes(':') ? playlist_id.split(':').pop() : playlist_id;
-    await spotifyFetch(`/playlists/${id}/followers`, { method: 'DELETE' });
-    return { content: [{ type: 'text', text: 'Playlist deleted' }] };
+    await spotifyFetch('/me/library', { method: 'DELETE', query: { uris: `spotify:playlist:${id}` } });
+    return { content: [{ type: 'text', text: 'Playlist removed from your library' }] };
   }
 );
 
@@ -924,20 +969,11 @@ server.tool('build_arc',
       const collected = [];
       for (const kw of shuffle([...profile.keywords])) {
         if (collected.length >= targetCount) break;
-        try {
-          const sr = await spotifyFetch('/search', { query: { q: kw, type: 'playlist', limit: 3 } });
-          const playlists = (sr?.playlists?.items ?? []).filter(p => p?.id);
-          if (!playlists.length) continue;
-          const pl = playlists[Math.floor(Math.random() * playlists.length)];
-          const total = pl.tracks?.total ?? 100;
-          const offset = Math.max(0, Math.floor(Math.random() * Math.max(1, total - 25)));
-          const pr = await spotifyFetch(`/playlists/${pl.id}/items`, { query: { limit: 25, offset } });
-          const tracks = (pr?.items ?? []).map(i => i?.track).filter(t => t?.id && !isBlacklisted(t));
-          for (const t of shuffle(tracks)) {
-            if (collected.length >= targetCount) break;
-            if (!collected.find(c => c.id === t.id)) collected.push(t);
-          }
-        } catch (_) {}
+        const tracks = await moodTracks(kw);
+        for (const t of shuffle(tracks)) {
+          if (collected.length >= targetCount) break;
+          if (!collected.find(c => c.id === t.id)) collected.push(t);
+        }
       }
       allUris.push(...collected.map(t => t.uri));
     }
@@ -1002,10 +1038,18 @@ server.tool('get_saved_tracks', 'Get liked/saved tracks.', { limit: z.number().m
   return { content: [{ type: 'text', text: JSON.stringify((data?.items ?? []).map(i => fmtTrackSlim(i.track))) }] };
 });
 
-server.tool('save_track',         'Like/save tracks.',         { track_ids: z.array(z.string()) }, async ({ track_ids }) => { await spotifyFetch('/me/tracks', { method: 'PUT',    body: { ids: track_ids } }); return { content: [{ type: 'text', text: `Saved ${track_ids.length} track(s)` }] }; });
-server.tool('remove_saved_track', 'Unlike/remove saved tracks.', { track_ids: z.array(z.string()) }, async ({ track_ids }) => { await spotifyFetch('/me/tracks', { method: 'DELETE', body: { ids: track_ids } }); return { content: [{ type: 'text', text: `Removed ${track_ids.length} track(s)` }] }; });
+async function updateSavedTracks(trackIds, method) {
+  const uris = trackIds.map(id => id.startsWith('spotify:track:') ? id : `spotify:track:${id}`);
+  for (let i = 0; i < uris.length; i += 40) {
+    await spotifyFetch('/me/library', { method, query: { uris: uris.slice(i, i + 40).join(',') } });
+  }
+  const action = method === 'PUT' ? 'Saved' : 'Removed';
+  return { content: [{ type: 'text', text: `${action} ${uris.length} track(s)` }] };
+}
 
-// ── Discovery ─────────────────────────────────────────────────────────────────
+const savedTracksInput = { track_ids: z.array(z.string().regex(/^(spotify:track:)?[a-zA-Z0-9]+$/)).min(1) };
+server.tool('save_track', 'Like tracks by ID or URI.', savedTracksInput, ({ track_ids }) => updateSavedTracks(track_ids, 'PUT'));
+server.tool('remove_saved_track', 'Unlike tracks by ID or URI.', savedTracksInput, ({ track_ids }) => updateSavedTracks(track_ids, 'DELETE'));
 
 server.tool('get_top_tracks',    'Get your top tracks.',   { time_range: z.enum(['short_term', 'medium_term', 'long_term']).default('medium_term'), limit: z.number().min(1).max(50).default(20) }, async ({ time_range, limit }) => { const data = await spotifyFetch('/me/top/tracks',   { query: { time_range, limit } }); return { content: [{ type: 'text', text: JSON.stringify((data?.items ?? []).map(fmtTrackSlim)) }] }; });
 server.tool('get_top_artists',   'Get your top artists.',  { time_range: z.enum(['short_term', 'medium_term', 'long_term']).default('medium_term'), limit: z.number().min(1).max(50).default(20) }, async ({ time_range, limit }) => { const data = await spotifyFetch('/me/top/artists',  { query: { time_range, limit } }); return { content: [{ type: 'text', text: JSON.stringify((data?.items ?? []).map(a => ({ name: a.name, uri: a.uri }))) }] }; });
@@ -1013,20 +1057,32 @@ server.tool('get_recently_played','Get recently played.', { limit: z.number().mi
 
 server.tool('get_artist', 'Get artist details and recent albums.', { artist_id: z.string() }, async ({ artist_id }) => {
   const id = artist_id.includes(':') ? artist_id.split(':').pop() : artist_id;
-  const [artist, tracks, albums] = await Promise.all([
-    spotifyFetch(`/artists/${id}`),
-    spotifyFetch('/search', { query: { q: `artist:${artist_id.includes(':') ? artist_id.split(':').pop() : artist_id}`, type: 'track', limit: 10 } }),
+  const artist = await spotifyFetch(`/artists/${id}`);
+  const [tracks, albums] = await Promise.all([
+    spotifyFetch('/search', { query: { q: `artist:${artist.name}`, type: 'track', limit: 10 } }),
     spotifyFetch(`/artists/${id}/albums`, { query: { limit: 10 } }),
   ]);
-  return { content: [{ type: 'text', text: JSON.stringify({ name: artist.name, genres: artist.genres, followers: artist.followers?.total, popularity: artist.popularity, uri: artist.uri, top_tracks: (tracks?.tracks?.items ?? []).map(fmtTrack), recent_albums: (albums?.items ?? []).map(a => ({ name: a.name, release_date: a.release_date, total_tracks: a.total_tracks, uri: a.uri })) }, null, 2) }] };
+  return { content: [{ type: 'text', text: JSON.stringify({ name: artist.name, genres: artist.genres, followers: artist.followers?.total, popularity: artist.popularity, uri: artist.uri, top_tracks: (tracks?.tracks?.items ?? []).filter(t => t?.artists?.some(a => a.id === id)).map(fmtTrack), recent_albums: (albums?.items ?? []).map(a => ({ name: a.name, release_date: a.release_date, total_tracks: a.total_tracks, uri: a.uri })) }, null, 2) }] };
 });
+
+// Preserve the tools' 20-result limit while respecting Spotify's 10 per request.
+async function searchSpoken(query, type, limit) {
+  const items = [];
+  for (let offset = 0; offset < limit; offset += 10) {
+    const size = Math.min(10, limit - offset);
+    const data = await spotifyFetch('/search', { query: { q: query, type, limit: size, offset } });
+    const page = data?.[type + 's'];
+    items.push(...(page?.items ?? []).filter(Boolean));
+    if (!page?.next) break;
+  }
+  return items;
+}
 
 server.tool('search_audiobook',
   'Search audiobooks by title or author. Returns audiobook URIs that can be played with the play tool.',
-  { query: z.string(), limit: z.number().min(1).max(20).default(10) },
+  { query: z.string(), limit: z.number().int().min(1).max(20).default(10) },
   async ({ query, limit }) => {
-    const data = await spotifyFetch('/search', { query: { q: query, type: 'audiobook', limit } });
-    const items = (data?.audiobooks?.items ?? []).map(a => ({
+    const items = (await searchSpoken(query, 'audiobook', limit)).map(a => ({
       name:    a.name,
       authors: a.authors?.map(x => x.name).join(', '),
       narrators: a.narrators?.map(x => x.name).join(', '),
@@ -1057,10 +1113,9 @@ server.tool('get_audiobook',
 
 server.tool('search_podcast',
   'Search podcasts by name. Returns show URIs that can be played with the play tool.',
-  { query: z.string(), limit: z.number().min(1).max(20).default(10) },
+  { query: z.string(), limit: z.number().int().min(1).max(20).default(10) },
   async ({ query, limit }) => {
-    const data = await spotifyFetch('/search', { query: { q: query, type: 'show', limit } });
-    const items = (data?.shows?.items ?? []).map(s => ({
+    const items = (await searchSpoken(query, 'show', limit)).map(s => ({
       name:      s.name,
       publisher: s.publisher,
       description: s.description?.slice(0, 200),
@@ -1124,7 +1179,7 @@ async function main() {
     app.use(express.json());
 
     app.use((req, res, next) => {
-      console.error(`${req.method} ${req.path} | headers: ${JSON.stringify(req.headers)}`);
+      console.error(`${req.method} ${req.path}`);
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, mcp-session-id, Authorization');
@@ -1180,15 +1235,16 @@ async function main() {
   }
 }
 
-// Background queue watcher — refills automatically as tracks play
-setInterval(async () => {
-  try {
-    const playback = await spotifyFetch('/me/player');
-    if (!playback?.is_playing) return;
-    const data = await spotifyFetch('/me/player/queue');
-    const depth = (data?.queue ?? []).length;
-    if (depth < MIN_QUEUE_DEPTH) await ensureQueueDepth();
-  } catch (_) {}
-}, 30000);
+module.exports = { createServer };
 
-main().catch(err => { console.error('Server error:', err); process.exit(1); });
+if (require.main === module) {
+  setInterval(async () => {
+    if (refillsPaused || refillPending || Date.now() < retryAfterTime) return;
+    try {
+      const playback = await spotifyFetch('/me/player');
+      if (playback?.is_playing && playback.currently_playing_type !== 'episode') scheduleRefill();
+    } catch (err) { console.error('Spotify playback check failed:', err.message); }
+  }, 30000).unref();
+
+  main().catch(err => { console.error('Server error:', err); process.exit(1); });
+}
