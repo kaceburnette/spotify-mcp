@@ -19,7 +19,7 @@ Claude handles everything. The only manual step is creating a free Spotify devel
 ## What it does
 
 - **Auto vibe detection** — Claude reads your session (what you're working on, energy, time of day) and sets the mood without you asking
-- **Personal track queuing** — queues tracks from your actual listening history, not generic playlists
+- **Track discovery** — searches playlists and tracks for an active mood, or uses personal listening history when no mood is set
 - **16 moods** — grind, focus, lock_in, hype, workout, chill, night_drive, and more
 - **Full Spotify control** — play, pause, skip, volume, search, queue, liked songs, top tracks, everything
 - **Persistent state** — mood and session survive restarts
@@ -28,7 +28,7 @@ Claude handles everything. The only manual step is creating a free Spotify devel
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 20+ recommended for the authentication helper
 - Spotify Premium
 - Spotify Developer app (free, 2 min)
 
@@ -92,6 +92,14 @@ Add this to your `~/.claude/CLAUDE.md`:
 
 ---
 
+## Playback and queue behavior
+
+- `detect_vibe` accepts `auto_apply: false` to preview a recommendation. When applying a mood, both mood tools wait for Spotify to accept playback before saving it. A failed request returns an MCP error.
+- Starting a track or mood leaves manually queued items alone. The server excludes the opener and visible queued tracks from automatic refills. Only successful additions count toward `tracksQueued`.
+- Spotify's [player API](https://developer.spotify.com/personal/documentation/web-api/reference/get-queue) has no clear operation. **Calling `clear_queue` changes playback.** It skips up to 50 items, which can include album and playlist tracks. It reports success only after Spotify returns an empty queue. It pauses refills in this server process until the next successful `play`, `next_track` or mood start.
+- [Spotify-owned editorial playlists](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items) may appear in search but return 404 for their contents. Mood discovery tries other playlists and falls back to track search.
+- Pass `best_match: true` to `search` to put [Spotify's best match](https://developer.spotify.com/personal/documentation/web-api/reference/search) first. The default keeps the usual result order.
+
 ## Moods
 
 | Mood | Energy | Sounds like |
@@ -135,7 +143,7 @@ Add this to your `~/.claude/CLAUDE.md`:
 | `add_to_playlist` | Add tracks to a playlist |
 | `remove_from_playlist` | Remove specific tracks |
 | `clear_playlist` | Remove all tracks (keeps playlist) |
-| `delete_playlist` | Delete the playlist entirely |
+| `delete_playlist` | Remove a playlist from your library |
 | `get_playlists` | Your playlists |
 | `get_playlist_tracks` | Tracks in a playlist |
 
@@ -155,7 +163,7 @@ Add this to your `~/.claude/CLAUDE.md`:
 | `get_queue` | What's coming up |
 | `add_to_queue` | Queue a specific track |
 | `queue_many` | Queue up to 100 tracks in one call |
-| `clear_queue` | Drain leftover queue from earlier sessions |
+| `clear_queue` | Skip upcoming items and verify the queue is empty |
 
 ### Sleep Timer
 | Tool | What it does |
@@ -181,7 +189,7 @@ Add this to your `~/.claude/CLAUDE.md`:
 | `get_top_tracks` | Your top tracks |
 | `get_top_artists` | Your top artists |
 | `get_recently_played` | Recent history |
-| `get_artist` | Artist info + top tracks + albums |
+| `get_artist` | Artist info, matching tracks and albums |
 | `get_album` | Album details + tracklist |
 
 ### Audiobooks & Podcasts
@@ -206,7 +214,13 @@ Add this to your `~/.claude/CLAUDE.md`:
 
 **"No tokens found"** — Run `node auth-setup.js` again.
 
-**403 on playlist tools** — Go to [spotify.com/account/apps](https://www.spotify.com/account/apps), remove your app, re-run `node auth-setup.js`.
+**403 on playlist tools** — Check playlist access and edit permissions. If the app lacks the required scopes, re-run `node auth-setup.js`.
+
+**429 from Spotify** — Wait for the reported retry interval before trying again. [Personal tier quotas](https://developer.spotify.com/personal/documentation/web-api/concepts/rate-limits-personal) are shared across a developer’s apps.
+
+## Tests
+
+Run `npm ci` and `npm test`. The tests use the MCP SDK with simulated Spotify responses and temporary configuration. They do not require a Spotify account.
 
 ---
 

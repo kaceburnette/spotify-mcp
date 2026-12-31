@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node server.js",
-    "auth": "node auth-setup.js"
+    "auth": "node auth-setup.js",
+    "test": "node --test"
   },
   "keywords": [
     "spotify",
@@ -34,6 +35,6 @@
     "@modelcontextprotocol/sdk": "^1.27.1",
     "express": "^5.2.1",
     "open": "^11.0.0",
-    "speaker": "^0.5.5"
+    "zod": "^4.3.6"
   }
 }

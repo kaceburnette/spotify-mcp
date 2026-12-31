@@ -24,9 +24,9 @@ Walk them through each step one at a time. Don't skip ahead.
 
 ## Rules
 
-1. **"Play some music" / "let's get music going" / any vibe request** → Call `set_mood` first based on context, then `play`. If nothing is queued, search for something that fits the mood and play it. No confirmation needed.
+1. **"Play some music" / "let's get music going" / any vibe request** → Call `set_mood` once based on context. It starts playback. If playback fails, report the error.
 
-2. **"Play [artist/song/genre]"** → Search, pick the top result, and play it. Don't list options unless the query is genuinely ambiguous.
+2. **"Play [artist/song/genre]"** → Search with `best_match: true`, pick the top result, and play it. Don't list options unless the query is genuinely ambiguous.
 
 3. **Never ask "want me to play this?"** — If the user mentioned music, they want music. Play it.
 
