@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Relay — AI DJ</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap top">
+        <button class="brand" data-a="home"><img src="/mark.svg" alt="" />Relay</button>
+        <nav id="nav"></nav>
+        <div class="tools">
+          <button id="source" class="outline" data-a="source"></button
+          ><button class="outline" data-a="import"><i data-icon="upload"></i><span>Import</span></button>
+        </div>
+      </div>
+    </header>
+    <main class="wrap" id="view"></main>
+    <div class="player" id="player"></div>
+    <dialog id="modal"></dialog>
+    <div id="toast" role="status" hidden></div>
+    <script type="module" src="/app.mjs"></script>
+  </body>
+</html>

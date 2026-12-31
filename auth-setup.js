@@ -28,7 +28,7 @@ const SCOPES = [
 if (!fs.existsSync(CONFIG_PATH)) {
   console.log(`
 ╔══════════════════════════════════════════════════════════════╗
-║              Spotify MCP v3 — First-Time Setup              ║
+║              Spotify MCP v4 — First-Time Setup              ║
 ╠══════════════════════════════════════════════════════════════╣
 ║                                                              ║
 ║  1. Go to https://developer.spotify.com/dashboard           ║
@@ -99,7 +99,7 @@ app.get('/callback', async (req, res) => {
 
     res.send(`<html><body style="background:#1a1a2e;color:#e0e0e0;font-family:monospace;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><div style="text-align:center"><h1 style="color:#1DB954">&#10003; Spotify Connected!</h1><p>Tokens saved. Close this tab and stop the server (Ctrl+C).</p></div></body></html>`);
     console.log('\n✓ Tokens saved to .spotify-tokens.json');
-    console.log('✓ Spotify MCP v3 is ready. Press Ctrl+C to stop this server.\n');
+    console.log('✓ Spotify MCP v4 is ready. Press Ctrl+C to stop this server.\n');
   } catch (err) {
     console.error('Auth error:', err.message);
     res.send('Auth error: ' + err.message);

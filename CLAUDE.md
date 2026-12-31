@@ -1,4 +1,10 @@
-# Spotify MCP — Claude Instructions
+# Relay DJ and Spotify MCP
+
+## Local DJ sessions
+
+For a live DJ set, an imported playlist, or specific transition requests, use Relay. Run `npm run dj` and open http://127.0.0.1:4174. The user may need to press Play once to unlock browser audio. Use `dj_library` to find the actual music sources, `dj_start` to start a fresh set and `dj_status` to check playback. For complex arcs translate the request into `dj_plan` with a duration, five energy points, ordered genres, discovery percentage and technique (club, melodic or balanced). Use `dj_steer` for a live direction or an effect on the next transition. Do not issue a second Spotify playback command on top of a local mix. Live effects need local files. Spotify Connect only controls track selection and playback.
+
+## Spotify instructions
 
 ## Setup Assistance
 

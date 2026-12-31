@@ -24,6 +24,8 @@ async function setup(t, respond = () => ({})) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   fs.copyFileSync(path.join(__dirname, '../server.js'), file);
+  fs.mkdirSync(path.join(dir,'dj'));
+  fs.copyFileSync(path.join(__dirname, '../dj/bridge.js'), path.join(dir,'dj/bridge.js'));
   fs.writeFileSync(path.join(dir, '.spotify-config.json'), '{}');
   fs.writeFileSync(path.join(dir, '.spotify-tokens.json'), JSON.stringify({
     accessToken: 'original', refreshToken: 'test', expiresAt: Date.now() + 3600000,
@@ -65,7 +67,7 @@ function moodApi({ route, query }) {
 
 test('all tools register, and a preview does not contact Spotify', async t => {
   const { call, calls, client } = await setup(t);
-  assert.equal((await client.listTools()).tools.length, 49);
+  assert.equal((await client.listTools()).tools.length, 56);
   const result = await call('detect_vibe', { context: 'deep focus', auto_apply: false });
   assert.equal(JSON.parse(result.text).auto_applied, false);
   assert.equal(calls.length, 0);

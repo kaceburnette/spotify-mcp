@@ -29,7 +29,7 @@ function loadTokens() {
 
 function saveTokens(t) { fs.writeFileSync(TOKEN_PATH, JSON.stringify(t, null, 2)); }
 
-const config = loadConfig();
+const config = fs.existsSync(CONFIG_PATH) ? loadConfig() : null;
 let _token = { accessToken: null, refreshToken: null, expiresAt: 0 };
 
 let refreshing;
@@ -40,6 +40,7 @@ async function ensureToken(rejectedToken) {
 }
 
 async function refreshIfNeeded(rejectedToken) {
+  if (!config) throw new Error('Run node auth-setup.js to enable Spotify. Relay DJ needs no Spotify login.');
   const saved = loadTokens();
   _token.refreshToken = saved.refreshToken;
   _token.accessToken  = saved.accessToken;
@@ -579,8 +580,8 @@ async function journalPreviousSession(previousMood, sessionStart) {
 
 // --- MCP Server ---
 
-function createServer() {
-  const server = new McpServer({ name: 'spotify', version: '3.4.0' });
+function createServer({local = true} = {}) {
+  const server = new McpServer({ name: 'spotify', version: '4.0.0' });
 
 // ── Mood ─────────────────────────────────────────────────────────────────────
 
@@ -1151,11 +1152,12 @@ server.tool('get_album', 'Get album details and track list.', { album_id: z.stri
 
 // ══════════════════════════════════════════════════════════════════════════════
 
+  if (local) require('./dj/bridge').registerDJ(server);
   return server;
 }
 
 async function main() {
-  if (prefs.startup_song) {
+  if (config && prefs.startup_song) {
     try { await spotifyFetch('/me/player/queue', { method: 'POST', query: { uri: prefs.startup_song } }); } catch (_) {}
   }
 
@@ -1196,7 +1198,7 @@ async function main() {
           await sessions.get(existingId).handleRequest(req, res, req.body);
           return;
         }
-        const mcpServer = createServer();
+        const mcpServer = createServer({local:false});
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => {
             const id = randomUUID();
@@ -1235,11 +1237,11 @@ async function main() {
   }
 }
 
-module.exports = { createServer };
+module.exports = { createServer, spotifyFetch };
 
 if (require.main === module) {
   setInterval(async () => {
-    if (refillsPaused || refillPending || Date.now() < retryAfterTime) return;
+    if (!config || !fs.existsSync(TOKEN_PATH) || refillsPaused || refillPending || Date.now() < retryAfterTime) return;
     try {
       const playback = await spotifyFetch('/me/player');
       if (playback?.is_playing && playback.currently_playing_type !== 'episode') scheduleRefill();

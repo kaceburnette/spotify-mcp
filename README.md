@@ -1,22 +1,64 @@
-# spotify-mcp
+# Relay DJ · Spotify MCP v4
 
-Tell Claude your vibe. It plays the music.
+Start a live mix from a description and a music source. Relay runs in your browser. The mixer works with your own audio files and ten short original instrumentals included for testing. Spotify is optional.
 
-49 tools. Auto vibe detection, cold-start auto-launch, smart queue management, DJ set builder, sleep timer, audiobooks & podcasts. Built for Claude Code.
+## Run Relay
 
----
+Use Node.js 20 or newer and a modern browser.
 
-## Quickstart
+```sh
+npm ci
+npm run dj
+```
 
-Tell Claude:
+Open [Relay](http://127.0.0.1:4174) in one tab. Select **James Hype** for a punchy tech house direction or **ILLENIUM** for melodic bass. Artist names describe broad musical directions. The bundled music consists of original demo cuts with fictional artist labels. The mix order, handoff points and effects are chosen during playback.
 
-> *"Set up this repo for me: github.com/kaceburnette/spotify-mcp"*
+1. Select **Import**, name a group “My house music” and select several browser-playable audio files you have permission to use. Include artist names in filenames such as `Artist - Title.mp3`. Each import becomes a selectable source.
+2. Try “My house music, James Hype style, 45 minutes, 70% familiar”. The app starts playing without opening a playlist editor or requiring a DJ controller.
+3. In **Live set**, try “go harder for 20 minutes then cool down”, “more chops”, “echo out”, “beat roll”, “bass swap”, “smooth blend” or “less vocals”. Transition requests apply to the next handoff. **Mix now** starts one immediately. The Space key pauses or resumes.
+4. Use **Set options** to adjust duration, transition length, genres, energy curve and mixing style. The optional mixer exposes controls for each deck, three EQ bands, filter, tempo, cue, sync and a crossfader.
+5. Like, replay or skip songs. Relay learns preferences for artists, genres, energy and tempo. Discovery controls how strongly it favors unfamiliar tracks. A small library will repeat once the eligible tracks have played.
+6. Save the set to **Sessions**. Replay restores the recorded local track order, including upcoming selections at save time. **Fresh mix** uses the same plan with new choices. Sessions contain references and settings, not recordings.
 
-Claude handles everything. The only manual step is creating a free Spotify developer app — Claude will tell you exactly what to do.
+## How the DJ works
 
----
+The browser estimates tempo and beat phase from transients, key from chroma profiles, and energy from level and tempo. A worker analyzes imported audio. Correct estimates and add genre and vocal tags in **Library**. The vocal preference relies on tags. Beat matching is approximate and works best with steady electronic music. A tempo gap over 10% disables automatic time matching.
 
-## What it does
+The selector combines an online preference model with artist spacing, novelty, tempo, harmonic compatibility and a time-varying energy target. The Web Audio mixer reads the waveform and the current output level, looks for a phrase boundary and chooses among six transitions. Filters, a feedback delay, audio-clock gain cuts and equal-power fades operate on the two decks during playback.
+
+The built-in prompt interpreter recognizes a limited vocabulary of styles and directions. For open-ended requests an MCP client can translate a conversation into a structured plan. No external AI account or microphone is required. Keep the tab open and the device awake. Background suspension or audio device changes can interrupt timing. Audio, analysis, preferences and history are local to this browser and origin. Clearing site storage removes them. Imported audio never goes through the MCP server. When using MCP, titles, artists, track attributes and session details can be returned to your client.
+
+## Connect MCP
+
+Start Relay as above, then register the existing stdio server in your MCP client. Claude Code example:
+
+```sh
+claude mcp add spotify -- node /absolute/path/to/spotify-mcp/server.js
+```
+
+Press Play once in the DJ tab to enable browser audio. Set `DJ_PORT` in both processes if you change the default port of 4174. The local bridge connects to the first tab. Reload your preferred tab if another held the connection. The hosted preview runs the browser mixer only. The legacy HTTP MCP endpoint omits local DJ control.
+
+| Tool | Purpose |
+|---|---|
+| `dj_library` | List sources and search the local library in pages of 50 |
+| `dj_start` | Start a new mix by description or named import |
+| `dj_plan` | Set five energy values, genres, minutes, discovery, mixing style, vocal preference, fade duration and autopilot |
+| `dj_control` | Start, pause, mix, skip, repeat, like, unlike, queue a local ID, save or restart |
+| `dj_steer` | Change the live direction or request an effect |
+| `dj_status` | Inspect elapsed time, target energy, live transition, decks and queue |
+| `dj_sessions` | List or restore saved sets |
+
+## Optional Spotify Connect
+
+Follow the Spotify setup below and open Spotify on a Premium device. Select **Spotify Connect** as the source to pick tracks from catalog searches. Use **Import → Use a Spotify playlist** with a playlist link or exact name to either match the playlist to previously imported files for mixing or have Spotify play a new selection. Matching uses normalized titles and artist names. Only the first 500 playlists and first 500 items are searched. Access restrictions apply.
+
+Spotify handles its own audio and transitions. Connect mode sends up to 60 selected track URIs to your device and does not download or mix Spotify streams. Existing device settings, manual queue entries, or other controllers can change playback order. A saved Spotify session starts a fresh selection. If mixing on this device, choose the local source instead.
+
+## Spotify MCP tools
+
+The original 49 Spotify tools remain available alongside seven local DJ tools.
+
+### Spotify features
 
 - **Auto vibe detection** — Claude reads your session (what you're working on, energy, time of day) and sets the mood without you asking
 - **Track discovery** — searches playlists and tracks for an active mood, or uses personal listening history when no mood is set
@@ -26,7 +68,7 @@ Claude handles everything. The only manual step is creating a free Spotify devel
 
 ---
 
-## Requirements
+### Spotify requirements
 
 - Node.js 20+ recommended for the authentication helper
 - Spotify Premium
@@ -34,7 +76,7 @@ Claude handles everything. The only manual step is creating a free Spotify devel
 
 ---
 
-## Setup
+## Spotify setup
 
 ### 1. Clone and install
 
@@ -123,7 +165,7 @@ Add this to your `~/.claude/CLAUDE.md`:
 
 ---
 
-## All tools
+## Spotify tool reference
 
 ### Mood & Vibe
 | Tool | What it does |
@@ -220,7 +262,7 @@ Add this to your `~/.claude/CLAUDE.md`:
 
 ## Tests
 
-Run `npm ci` and `npm test`. The tests use the MCP SDK with simulated Spotify responses and temporary configuration. They do not require a Spotify account.
+Run `npm ci` and `npm test`. The tests exercise the mixer planner, signal analysis, feedback model, local bridge, and MCP SDK with simulated Spotify responses and temporary configuration. They do not require a Spotify account.
 
 ---
 
