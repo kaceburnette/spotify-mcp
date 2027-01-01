@@ -66,6 +66,7 @@ const hero = () => `<section class="hero">
     <button class="send" aria-label="Start mix">${icon('arrow-up', 22)}</button>
   </form>
   <div class="row chips">
+   <button data-a="quick">${icon('audio-lines', 14)}Quick cuts</button>
    ${['James Hype', 'ILLENIUM', 'Ibiza sunset', 'Surprise me'].map((s, i) => `<button data-a="seed" data-id="${s}">${i === 3 ? icon('shuffle', 14) : ''}${s}</button>`).join('')}
   </div>
 </section>
@@ -114,7 +115,19 @@ function live() {
      ? '<p>Spotify Connect handles playback and transitions on your device.</p>'
      : `<canvas id="wave" height="86" width="1100" title="Click to seek"></canvas>
  <div class="row between"><small id="transition">${dj.mix ? 'Mixing · ' + dj.mix.type : dj.plan.nextEffect ? 'Next · ' + dj.plan.nextEffect : dj.lastEffect ? 'Last transition · ' + dj.lastEffect : 'Ready to mix'}</small>
- <button data-a="mix" class="hot">${icon('blend')} ${dj.mix ? 'Finish mix' : 'Mix now'}</button></div>`
+ <button data-a="mix" class="hot">${icon('blend')} ${dj.mix ? 'Finish mix' : 'Mix now'}</button></div>
+ <div class="handoff">
+ ${
+   dj.mix
+     ? `<div class="row between"><small>${esc(dj.mix.reason)} → ${esc(dj.other.track?.title)}</small><small id="mixProgress"></small></div><progress max="1" value="0" id="mixBar"></progress>`
+     : dj.lastMix
+       ? `<div class="row between"><small>Last mix · ${esc(dj.lastMix.type)}</small>
+ ${dj.lastMix.rated ? '<small>Feedback saved</small>' : `<div class="row">${btn('rate', 'thumbs-up', 'More transitions like this', 'round', 'up')}${btn('rate', 'thumbs-down', 'Fewer transitions like this', 'round', 'down')}</div>`}</div>`
+       : dj.other.track
+         ? '<small>Autopilot chooses each transition as you listen.</small>'
+         : '<small>Add at least two tracks to hear a transition.</small>'
+ }
+ </div>`
  }
  </section>
  <section class="panel"><div class="row between"><h3>${icon('sparkles')} AI DJ</h3>${dj.remote ? 'Spotify Connect' : `<button data-a="auto" class="row auto">Autopilot <span class="toggle ${p.auto ? 'on' : ''}"></span></button>`}</div>
@@ -126,7 +139,7 @@ function live() {
  ${plot()}<div class="row between"><small>Familiar</small><small id="discoverVal">${p.discovery}% discovery</small></div>
  ${range('discovery', 'Discovery', p.discovery)}
  <form id="steer" class="prompt mini"><input name="direction" placeholder="Try “echo out” or “more chops”…" aria-label="Steer the mix" required><button class="send" aria-label="Apply direction">${icon('arrow-up')}</button></form>
- <div class="row chips">${['Go harder', 'Cool down', 'Less vocals'].map((x) => `<button data-a="steer" data-id="${x}">${x}</button>`).join('')}</div>`
+ <div class="row chips"><button data-a="pace" aria-pressed="${!!p.quick}">${icon('audio-lines', 14)}Quick cuts</button>${['Go harder', 'Cool down', 'Less vocals'].map((x) => `<button data-a="steer" data-id="${x}">${x}</button>`).join('')}</div>`
  }
  </section></div>
  <div class="sectionhead"><h2>Up next</h2><small>${esc(dj.options[p.source])}</small></div>
@@ -213,6 +226,12 @@ function render() {
   }
   update();
 }
+function seekLocal(when) {
+  if (dj.mix) dj.cancelMix();
+  dj.enteredAt = when;
+  dj.deck.audio.currentTime = when;
+  render();
+}
 function updateRange(input, value) {
   if (!input || input.matches(':active')) return;
   input.value = value;
@@ -224,6 +243,10 @@ function update() {
   if (page === 'live') {
     $('elapsed').textContent = time(dj.elapsed) + ' / ' + time(dj.plan.minutes * 60);
     if ($('target')) {
+      if (dj.mix && $('mixProgress')) {
+        $('mixBar').value = dj.mix.progress;
+        $('mixProgress').textContent = Math.round(100 * dj.mix.progress) + '%';
+      }
       if (dj.handoff && !dj.mix) {
         $('transition').textContent =
           (dj.plan.nextEffect || 'Auto mix') +
@@ -367,6 +390,9 @@ async function act(action, id) {
       close();
       navigate('home');
     },
+    quick: () => start('Club heat quick cuts', { quick: true }),
+    rate: () => dj.rateMix(id === 'up'),
+    pace: () => notify(dj.steer(dj.plan.quick ? 'full tracks' : 'quick cuts')),
     seed: () =>
       start(id === 'Surprise me' ? styles[Math.floor(Math.random() * styles.length)].name : id),
     style: () => start(styles[id].name),
@@ -456,8 +482,7 @@ document.addEventListener('click', (e) => {
     e.preventDefault();
     act(b.dataset.a, b.dataset.id).catch(report);
   }
-  if (e.target.id === 'wave')
-    dj.deck.audio.currentTime = (e.offsetX / e.target.clientWidth) * dj.current.duration;
+  if (e.target.id === 'wave') seekLocal((e.offsetX / e.target.clientWidth) * dj.current.duration);
 });
 document.addEventListener('keydown', (e) => {
   if (e.code === 'Space' && !dialog.open && !/INPUT|SELECT|BUTTON/.test(e.target.tagName)) {
@@ -504,7 +529,7 @@ document.addEventListener('change', (e) => {
       dj.request('seek', { ms: Math.round(when * 1000) })
         .then(() => (dj.progress = when))
         .catch(report);
-    else dj.deck.audio.currentTime = when;
+    else seekLocal(when);
   }
 });
 document.addEventListener('submit', async (e) => {

@@ -35,48 +35,126 @@ export function exitPoint(t, fade) {
   return Math.max(0.1, best);
 }
 
-export function transition(a, b, plan, last, level, random = Math.random) {
-  const ratio = a.bpm / b.bpm,
-    match = Math.abs(1 - ratio) <= 0.1;
-  const sharp = plan.technique === 'club';
-  const melodic = plan.technique === 'melodic';
-  const weight = {
-    'Stutter drop': sharp ? 5 : level > 78 ? 2 : 0.15,
-    'Bass swap': match ? (sharp ? 6 : 3) : 0,
-    'Echo out': match ? 1 : 6,
-    'Filter rise': melodic ? 5 : 2,
-    'Beat roll': sharp ? 8 : level > 65 ? 3 : 0.6,
-    'Long blend': match && harmonic(a.key, b.key) ? (melodic ? 8 : 3) : 0,
-  };
-  if (last) weight[last] *= 0.12;
-  const total = Object.values(weight).reduce((s, v) => s + v, 0);
-  let ticket = random() * total;
-  const type =
-    plan.nextEffect || Object.keys(weight).find((k) => (ticket -= weight[k]) < 0) || 'Echo out';
-  const beat = 60 / a.bpm;
-  const seconds =
-    Math.min(plan.fade, a.duration * 0.45, b.duration * 0.4) *
-    (type === 'Stutter drop' || !match ? 0.67 : 1);
-  const duration = Math.max(
-    0.25,
-    Math.min(seconds, Math.max(1, Math.round(seconds / beat / 4)) * beat * 4),
-  );
-  // Look for a change of intensity near an incoming phrase boundary.
-  let cue = b.phase || 0,
-    contrast = -Infinity;
-  const stride = (60 / b.bpm) * 4;
-  for (let t = cue + stride; t < Math.min(34, b.duration * 0.44); t += stride) {
-    const bin = Math.round((t / b.duration) * b.wave.length);
-    const count = Math.max(1, Math.floor((stride / b.duration) * b.wave.length));
-    const sum = (arr) => arr.reduce((a, x) => a + x, 0) / count;
-    const delta = sum(b.wave.slice(bin, bin + count)) - sum(b.wave.slice(bin - count, bin));
-    if (delta > contrast && delta > 5) {
-      contrast = delta;
-      cue = t;
+// Quarter-second RMS windows make a sparse intro distinguishable from a
+// strong drop even when both contain peaks at full scale.
+function levelAt(track, position, seconds) {
+  const samples = track.dynamics;
+  if (!samples?.length) return 1;
+  const begin = Math.floor(Math.max(0, position) * 4);
+  const slice = samples.slice(begin, begin + Math.max(1, Math.round(seconds * 4)));
+  return slice.reduce((sum, n) => sum + n, 0) / Math.max(1, slice.length) / 100;
+}
+
+export function entryPoint(track, seconds, type, rate = 1) {
+  const beat = 60 / track.bpm;
+  const start = track.phase || 0;
+  const drop = ['Beat roll', 'Stutter drop'].includes(type);
+  const reveal = drop
+    ? Math.max(1, Math.round((seconds * rate) / beat) - 2)
+    : Math.round((seconds * rate) / beat / 2);
+  let best = start,
+    high = -Infinity;
+  for (let bar = 0; bar < Math.min(40, track.duration * 0.45); bar += 4 * beat) {
+    const hit = start + bar;
+    const cue = hit - reveal * beat;
+    if (cue < 0 || cue + seconds * rate > track.duration * 0.78) continue;
+    const leading = levelAt(track, cue, 2 * beat);
+    const strong = levelAt(track, hit, 4 * beat);
+    const rise = strong - levelAt(track, hit - 4 * beat, 4 * beat);
+    const score =
+      strong + Math.max(-0.5, rise) * (drop ? 1.3 : 0.45) + leading * (drop ? 0.05 : 0.35) - cue * 0.009;
+    if (score > high) {
+      best = cue;
+      high = score;
     }
   }
-  if (type === 'Long blend' || type === 'Filter rise') cue = b.phase || 0;
-  return { type, duration, beat, cue, match };
+  return best;
+}
+
+// A contextual preference model learns from explicit handoff ratings.
+// A Beta(1,1) prior shrinks sparse ratings toward neutral, leaving exploration.
+export function rateTransition(stats, { type, context }, liked) {
+  const key = context + '|' + type;
+  const counts = (stats[key] ??= { good: 0, bad: 0 });
+  counts[liked ? 'good' : 'bad']++;
+}
+export function preference(stats, context, type) {
+  const counts = stats?.[context + '|' + type];
+  if (!counts) return 1;
+  return Math.exp((2 * (counts.good - counts.bad)) / (2 + counts.good + counts.bad));
+}
+
+export function transition(a, b, plan, last, level, random = Math.random, live = {}) {
+  const tempo = a.bpm * (live.rate || 1);
+  const ratio = tempo / b.bpm,
+    beat = 60 / tempo;
+  const stable = Math.min(a.confidence ?? 1, b.confidence ?? 1) >= 0.13;
+  const match = stable && Math.abs(ratio - 1) <= 0.1;
+  const quiet = (live.level ?? 0.1) < 0.035;
+  const sharp = plan.technique === 'club',
+    melodic = plan.technique === 'melodic';
+  const compatible = harmonic(a.key, b.key);
+  const weights = {
+    'Stutter drop': quiet ? 0 : sharp ? 5 : level > 78 ? 2 : 0.15,
+    'Bass swap': match && !quiet ? (sharp ? 6 : 3) : 0,
+    'Echo out': match ? 1 : 6,
+    'Filter rise': quiet ? 7 : melodic ? 5 : 2,
+    'Beat roll': !quiet && stable ? (sharp ? 8 : level > 65 ? 3 : 0.6) : 0,
+    'Long blend': match && compatible ? (melodic ? 8 : 3) : 0,
+  };
+  const context = [plan.technique, match ? 'sync' : 'free', level > 65 ? 'peak' : 'steady'].join(':');
+  for (const type of Object.keys(weights)) weights[type] *= preference(live.stats, context, type);
+  if (last) weights[last] *= 0.12;
+  let ticket = random() * Object.values(weights).reduce((sum, n) => sum + n, 0);
+  const type =
+    plan.nextEffect || Object.keys(weights).find((k) => (ticket -= weights[k]) < 0) || 'Echo out';
+  const limit = Math.min(plan.fade, a.duration * 0.45, b.duration * 0.4, live.remaining ?? Infinity);
+  const beats = Math.floor(limit / beat);
+  const count = beats >= 4 ? 4 * Math.floor(beats / 4) : beats;
+  const duration = Math.max(0, Math.min(limit, (count || 1) * beat));
+  const cue = entryPoint(b, duration, type, match ? ratio : 1);
+  const reason = plan.nextEffect
+    ? 'Requested'
+    : quiet
+      ? 'Quiet exit'
+      : !stable
+        ? 'Flexible beat grid'
+        : !match
+          ? 'Tempo change'
+          : type === 'Long blend'
+            ? 'Compatible keys'
+            : sharp
+              ? 'Club energy'
+              : 'Matched beats';
+  return { type, duration, beat, cue, match, reason, context };
+}
+
+// Automation runs against the audio clock, independently of UI repaints.
+export function mixPosition(type, p, beat, duration) {
+  if (type === 'Beat roll' || type === 'Stutter drop') {
+    const width = clamp(beat / duration, 0.055, 0.28);
+    return clamp((p - (1 - 2 * width)) / width + 0.5);
+  }
+  return clamp(p);
+}
+
+export function scheduleGains(outgoing, incoming, m) {
+  const { at, duration, type, beat } = m;
+  const steps = 128;
+  for (const [gain, side] of [
+    [outgoing, 0],
+    [incoming, 1],
+  ]) {
+    gain.cancelScheduledValues(at);
+    gain.setValueAtTime(side === 0 ? 1 : 0, at);
+    for (let i = 1; i <= steps; i++) {
+      const x = mixPosition(type, i / steps, beat, duration);
+      gain.linearRampToValueAtTime(
+        Math.cos(((side ? 1 - x : x) * Math.PI) / 2),
+        at + (duration * i) / steps,
+      );
+    }
+  }
 }
 
 export function effects(ctx, input, output) {
@@ -97,18 +175,14 @@ export function effects(ctx, input, output) {
   input.connect(meter).connect(bass).connect(sweep).connect(dry).connect(output);
   input.connect(send).connect(delay).connect(wet).connect(output);
   delay.connect(feedback).connect(delay);
-  function set(param, v) {
-    param.setTargetAtTime(v, ctx.currentTime, 0.011);
+  const params = [bass.gain, sweep.frequency, send.gain, feedback.gain, wet.gain, dry.gain];
+  function reset() {
+    const now = ctx.currentTime;
+    params.forEach((param, i) => {
+      param.cancelScheduledValues(now);
+      param.setTargetAtTime([0, 20, 0, 0, 0, 1][i], now, 0.006);
+    });
   }
-  const reset = () => {
-    dry.gain.cancelScheduledValues(ctx.currentTime);
-    set(bass.gain, 0);
-    set(sweep.frequency, 20);
-    set(send.gain, 0);
-    set(feedback.gain, 0);
-    set(wet.gain, 0);
-    set(dry.gain, 1);
-  };
   send.gain.value = feedback.gain.value = wet.gain.value = 0;
   return {
     reset,
@@ -116,52 +190,54 @@ export function effects(ctx, input, output) {
       meter.getFloatTimeDomainData(samples);
       return Math.sqrt(samples.reduce((sum, v) => sum + v * v, 0) / samples.length);
     },
-    prepare({ beat, type }) {
+    program({ type, at, beat, duration }, incoming) {
       reset();
-      delay.delayTime.value = beat * (type === 'Beat roll' ? 0.5 : 0.75);
-    },
-    // Schedule the cuts on the audio clock. Each half beat becomes quarters
-    // and then eighths, even if the UI thread is busy rendering a waveform.
-    chop(duration, beat) {
-      const start = ctx.currentTime;
-      const param = dry.gain;
-      param.cancelScheduledValues(start);
-      param.setValueAtTime(1, start);
-      for (let time = duration * 0.25; time < duration * 0.9; ) {
-        const step = beat / (time < duration * 0.5 ? 2 : time < duration * 0.72 ? 4 : 8);
-        const at = start + time;
-        param.setValueAtTime(1, at);
-        param.linearRampToValueAtTime(0.025, at + 0.005);
-        param.setValueAtTime(0.025, at + step * 0.45);
-        param.linearRampToValueAtTime(1, at + step * 0.45 + 0.005);
-        time += step;
+      const end = at + duration;
+      const mid = at + duration / 2;
+      const set = (p, v, time) => p.setTargetAtTime(v, time, 0.006);
+      if (type === 'Bass swap') {
+        set(bass.gain, incoming ? -24 : 0, at);
+        set(bass.gain, incoming ? 0 : -24, mid);
       }
-    },
-    incoming(type, p) {
-      set(bass.gain, type === 'Bass swap' && p < 0.5 ? -26 : 0);
-      set(sweep.frequency, type === 'Filter rise' ? 20 + 2400 * (1 - p) ** 3 : 20);
-    },
-    outgoing(type, p) {
-      if (type === 'Bass swap') set(bass.gain, p > 0.5 ? -28 : 0);
-      if (
-        type === 'Echo out' ||
-        type === 'Filter rise' ||
-        type === 'Beat roll' ||
-        type === 'Stutter drop'
-      )
-        set(sweep.frequency, 20 + 3000 * p ** 3);
+      if (type === 'Filter rise') {
+        sweep.frequency.setValueAtTime(incoming ? 1700 : 20, at);
+        sweep.frequency.exponentialRampToValueAtTime(incoming ? 20 : 1300, end);
+      }
+      if (incoming) return;
       if (type === 'Echo out') {
-        set(send.gain, p < 0.65 ? 0.65 : 0);
-        set(feedback.gain, 0.54);
-        set(wet.gain, clamp(p * 2) * 0.8);
-        set(dry.gain, clamp(1.7 - p * 3));
+        delay.delayTime.setValueAtTime(beat * 0.75, at);
+        set(send.gain, 0.7, at);
+        set(feedback.gain, 0.49, at);
+        set(wet.gain, 0.8, at + duration * 0.22);
+        set(send.gain, 0, mid);
+        dry.gain.setValueAtTime(1, at + duration * 0.28);
+        dry.gain.linearRampToValueAtTime(0.08, at + duration * 0.62);
       }
-      if (type === 'Beat roll') {
-        // Capture the most recent half-beat then recirculate it into the cut.
-        set(send.gain, p < 0.52 ? 1 : 0);
-        set(feedback.gain, p >= 0.52 ? 0.96 : 0);
-        set(wet.gain, p >= 0.52 ? 1 : 0);
-        set(dry.gain, p < 0.52 ? 1 : 0);
+      if (type === 'Beat roll' && duration >= 4 * beat - 0.001) {
+        // Capture the first half of a kick on a full beat. Feedback takes over
+        // only after that half beat is in the delay, avoiding a silent loop.
+        const hit = end - 2 * beat;
+        const capture = hit - Math.min(4 * beat, duration - 2 * beat);
+        const loop = capture + beat / 2;
+        delay.delayTime.setValueAtTime(beat / 2, at);
+        send.gain.setValueAtTime(1, capture);
+        send.gain.setValueAtTime(0, loop);
+        feedback.gain.setValueAtTime(0.99, loop);
+        set(wet.gain, 1, loop);
+        set(dry.gain, 0, loop);
+      }
+      if (type === 'Stutter drop') {
+        const hit = end - Math.min(2 * beat, duration * 0.25);
+        for (let t = at; t < hit - 0.01; ) {
+          const step = beat / (t < hit - 4 * beat ? 2 : t < hit - 2 * beat ? 4 : 8);
+          const cut = t + step * 0.52;
+          if (cut > hit - 0.012) break;
+          dry.gain.setValueAtTime(1, cut);
+          dry.gain.linearRampToValueAtTime(0.035, cut + 0.005);
+          dry.gain.setValueAtTime(0.035, t + step - 0.005);
+          dry.gain.linearRampToValueAtTime(1, t + step);
+          t += step;
+        }
       }
     },
   };

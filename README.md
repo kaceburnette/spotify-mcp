@@ -13,6 +13,8 @@ npm run dj
 
 Open [Relay](http://127.0.0.1:4174) in one tab. Select **James Hype** for a punchy tech house direction or **ILLENIUM** for melodic bass. Artist names describe broad musical directions. The bundled music consists of original demo cuts with fictional artist labels. The mix order, handoff points and effects are chosen during playback.
 
+For a fast audition press **Quick cuts**. Autopilot waits roughly eight bars after each transition, then starts the next one. Select **Quick cuts** again on Live set to go back to full tracks. You can also say “quick cuts” or “full tracks” in the steering field. Keep the tab active.
+
 1. Select **Import**, name a group “My house music” and select several browser-playable audio files you have permission to use. Include artist names in filenames such as `Artist - Title.mp3`. Each import becomes a selectable source.
 2. Try “My house music, James Hype style, 45 minutes, 70% familiar”. The app starts playing without opening a playlist editor or requiring a DJ controller.
 3. In **Live set**, try “go harder for 20 minutes then cool down”, “more chops”, “echo out”, “beat roll”, “bass swap”, “smooth blend” or “less vocals”. Transition requests apply to the next handoff. **Mix now** starts one immediately. The Space key pauses or resumes.
@@ -24,7 +26,9 @@ Open [Relay](http://127.0.0.1:4174) in one tab. Select **James Hype** for a punc
 
 The browser estimates tempo and beat phase from transients, key from chroma profiles, and energy from level and tempo. A worker analyzes imported audio. Correct estimates and add genre and vocal tags in **Library**. The vocal preference relies on tags. Beat matching is approximate and works best with steady electronic music. A tempo gap over 10% disables automatic time matching.
 
-The selector combines an online preference model with artist spacing, novelty, tempo, harmonic compatibility and a time-varying energy target. The Web Audio mixer reads the waveform and the current output level, looks for a phrase boundary and chooses among six transitions. Filters, a feedback delay, audio-clock gain cuts and equal-power fades operate on the two decks during playback.
+The mixer measures low-frequency drum attacks, checks beat confidence, and adjusts input gain based on the track’s loud passages. It avoids automatic tempo locking when it cannot establish a stable pulse. Reimport files added before this update to compute the extra level and timing information. Use the thumbs under the waveform after a transition to teach the mixer which handoffs work for you. These ratings are separate from track likes. Relay weights similar effects more or less often for the same style, tempo compatibility and energy range. Explicit effect requests take priority.
+
+The selector combines an online preference model with artist spacing, novelty, tempo, harmonic compatibility and a time-varying energy target. The Web Audio mixer schedules fades and effects on the audio clock, reads the waveform and the current output level, looks for a phrase boundary and chooses among six transitions. Filters, a feedback delay, audio-clock gain cuts and equal-power fades operate on the two decks during playback.
 
 The built-in prompt interpreter recognizes a limited vocabulary of styles and directions. For open-ended requests an MCP client can translate a conversation into a structured plan. No external AI account or microphone is required. Keep the tab open and the device awake. Background suspension or audio device changes can interrupt timing. Audio, analysis, preferences and history are local to this browser and origin. Clearing site storage removes them. Imported audio never goes through the MCP server. When using MCP, titles, artists, track attributes and session details can be returned to your client.
 
@@ -42,8 +46,8 @@ Press Play once in the DJ tab to enable browser audio. Set `DJ_PORT` in both pro
 |---|---|
 | `dj_library` | List sources and search the local library in pages of 50 |
 | `dj_start` | Start a new mix by description or named import |
-| `dj_plan` | Set five energy values, genres, minutes, discovery, mixing style, vocal preference, fade duration and autopilot |
-| `dj_control` | Start, pause, mix, skip, repeat, like, unlike, queue a local ID, save or restart |
+| `dj_plan` | Set five energy values, genres, minutes, discovery, mixing style, vocal preference, fade duration, quick cuts (`quick`) and autopilot |
+| `dj_control` | Start, pause, mix, skip, repeat, like, unlike, rate the last handoff (`like_transition` or `dislike_transition`), queue a local ID, save or restart |
 | `dj_steer` | Change the live direction or request an effect |
 | `dj_status` | Inspect elapsed time, target energy, live transition, decks and queue |
 | `dj_sessions` | List or restore saved sets |

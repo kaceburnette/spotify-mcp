@@ -18,13 +18,15 @@ export class Sound {
       const ctx = (this.ctx = new AudioContext());
       this.output = ctx.createGain();
       this.output.gain.value = this.master;
-      const limiter = ctx.createDynamicsCompressor();
+      const limiter = (this.limiter = ctx.createDynamicsCompressor());
       limiter.threshold.value = -6;
       limiter.ratio.value = 10;
       limiter.knee.value = 6;
       this.output.connect(limiter).connect(ctx.destination);
       for (const d of this.decks) {
-        let last = ctx.createMediaElementSource(d.audio);
+        d.trim = ctx.createGain();
+        d.trim.gain.value = d.track?.trim ?? 1;
+        let last = ctx.createMediaElementSource(d.audio).connect(d.trim);
         d.filters = ['lowshelf', 'peaking', 'highshelf', 'lowpass'].map((type, i) => {
           const f = ctx.createBiquadFilter();
           f.type = type;
@@ -65,7 +67,8 @@ export class Sound {
     for (let i = 0; i < 2; i++) {
       const value = Math.cos(((i ? 1 - this.x : this.x) * Math.PI) / 2);
       const param = this.decks[i].gain.gain;
-      if (instant) param.value = value;
+      param.cancelScheduledValues(this.ctx.currentTime);
+      if (instant) param.setValueAtTime(value, this.ctx.currentTime);
       else param.setTargetAtTime(value, this.ctx.currentTime, 0.012);
     }
   }
@@ -74,10 +77,16 @@ export class Sound {
     d.audio.pause();
     d.fx?.reset();
     d.track = t;
+    if (d.trim) d.trim.gain.setValueAtTime(t?.trim ?? 1, this.ctx.currentTime);
     if (t) d.audio.src = t.src;
     else d.audio.removeAttribute('src');
     d.audio.load();
     d.audio.playbackRate = 1;
+  }
+  async pause() {
+    // Freeze gain curves and delays together with the two media transports.
+    this.stop();
+    if (this.ctx?.state === 'running') await this.ctx.suspend();
   }
   stop() {
     this.decks.forEach((d) => d.audio.pause());

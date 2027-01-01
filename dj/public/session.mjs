@@ -1,6 +1,13 @@
 import demo from './demo.mjs';
 import { Sound } from './sound.mjs';
-import { transition, requestedEffect, exitPoint } from './performance.mjs';
+import {
+  transition,
+  requestedEffect,
+  exitPoint,
+  scheduleGains,
+  mixPosition,
+  rateTransition,
+} from './performance.mjs';
 import { read, write, storage, inspect } from './library.mjs';
 import { select, learn, interpret, energy, clamp, defaults } from './brain.mjs';
 import { styles, styleFor } from './styles.mjs';
@@ -34,12 +41,15 @@ export class Session {
   constructor() {
     this.sound = new Sound();
     this.memory = read('taste', { items: {}, weights: {} });
+    this.transitionStats = read('transitions', {});
+    this.lastMix = null;
     this.archive = read('sessions', []);
     this.groups = read('groups', {});
     this.tracks = demo.map((t) => ({ ...t, ...read('edits', {})[t.id] }));
     this.source = read('source', 'demo');
     this.plan = { ...defaults, source: 'demo', technique: 'balanced', minutes: 6 };
     this.active = 0;
+    this.enteredAt = 0;
     this.queue = [];
     this.history = [];
     this.pins = [];
@@ -103,10 +113,17 @@ export class Session {
   get handoff() {
     if (this.remote || !this.other.track || !this.plan.auto) return null;
     const t = this.current;
-    const key = [t.id, t.bpm, this.plan.fade, this.other.track.id].join('/');
+    const key = [t.id, t.bpm, this.plan.fade, this.other.track.id, this.plan.quick, this.enteredAt].join(
+      '/',
+    );
     if (this.exitKey !== key) {
       this.exitKey = key;
       this.exitAt = exitPoint(t, Math.min(this.plan.fade, this.other.track.duration * 0.4));
+    }
+    if (this.plan.quick) {
+      const bar = 240 / t.bpm;
+      const origin = Math.ceil((this.enteredAt - t.phase) / bar) * bar + t.phase;
+      return Math.min(this.exitAt, origin + 8 * bar);
     }
     return this.exitAt;
   }
@@ -132,6 +149,17 @@ export class Session {
     for (const [index, file] of [...files].entries()) {
       progress(index + 1, files.length, file.name);
       const exists = this.tracks.find((t) => t.file?.name === file.name && t.file.size === file.size);
+      if (exists && !exists.dynamics) {
+        try {
+          const { trim, dynamics, confidence, phase } = await inspect(file, this.sound.ctx);
+          const { src, ...record } = exists;
+          await storage('put', { ...record, trim, dynamics, confidence, phase });
+          Object.assign(exists, { trim, dynamics, confidence, phase });
+        } catch {
+          failed.push(file.name);
+          continue;
+        }
+      }
       if (exists) {
         ids.push(exists.id);
         continue;
@@ -151,6 +179,17 @@ export class Session {
       write('groups', this.groups);
       this.source = id;
       write('source', id);
+    }
+    if (ids.length && !this.playing && !this.remote) {
+      this.cancelMix();
+      this.plan.source = this.source;
+      this.plan.minutes = 60;
+      this.pins = [];
+      this.history = [];
+      this.enteredAt = 0;
+      this.elapsed = 0;
+      this.sound.load(this.active, this.pool()[0]);
+      this.newQueue();
     }
     this.onchange();
     return (
@@ -217,7 +256,13 @@ export class Session {
     if (this.remote || this.mix) return;
     const pool = this.pool();
     let elapsed =
-      this.elapsed + Math.max(0, (this.current?.duration || 0) - this.position - this.plan.fade);
+      this.elapsed +
+      Math.max(
+        0,
+        (this.plan.quick
+          ? this.enteredAt + 1920 / this.current.bpm
+          : this.current.duration - this.plan.fade) - this.position,
+      );
     const list = [],
       recent = [...this.history, this.current].filter(Boolean);
     const boost =
@@ -241,7 +286,9 @@ export class Session {
       if (!candidate) break;
       recent.push(candidate);
       list.push(candidate);
-      elapsed += Math.max(1, candidate.duration - this.plan.fade);
+      elapsed += this.plan.quick
+        ? 1920 / candidate.bpm + this.plan.fade
+        : Math.max(1, candidate.duration - this.plan.fade);
     }
     this.queue = list;
     if (this.other.track !== list[0]) this.sound.load(1 - this.active, list[0]);
@@ -341,6 +388,7 @@ export class Session {
             ? 'melodic'
             : 'balanced',
       ...patch,
+      quick: /quick (mix|cuts)|rapid (mix|cuts)|fast cuts/i.test(text),
       ...override,
     };
     if (style && (!patch.genres || patch.genres.length === 1))
@@ -380,6 +428,7 @@ export class Session {
       this.remote = false;
       this.sound.stop();
       this.active = 0;
+      this.enteredAt = 0;
       this.sound.cross(0, true);
       this.sound.load(0, first);
       this.sound.load(1, null);
@@ -398,6 +447,8 @@ export class Session {
     this.plan = plan;
     this.mix = null;
     this.lastEffect = '';
+    this.lastMix = null;
+    this.measuredLevel = null;
     this.boost = {};
     this.elapsed = 0;
     this.history = [];
@@ -435,7 +486,10 @@ export class Session {
   }
   async pause() {
     if (this.remote) await this.request('pause');
-    else this.sound.stop();
+    else {
+      this.playing = false;
+      await this.sound.pause();
+    }
     this.playing = false;
     this.onchange();
   }
@@ -446,6 +500,7 @@ export class Session {
       this.progress = 0;
     } else {
       this.cancelMix();
+      this.enteredAt = 0;
       this.deck.audio.currentTime = 0;
     }
     await this.play();
@@ -469,38 +524,69 @@ export class Session {
       return;
     }
     if (!this.other.track) throw Error('Add another track to mix.');
+    if (this.startingMix) return;
+    this.startingMix = true;
+    try {
+      await this.beginMix(skip, instant);
+    } finally {
+      this.startingMix = false;
+    }
+  }
+  async beginMix(skip, instant) {
     await this.sound.enable();
     if (!this.playing && !instant) await this.play();
     const a = this.deck,
       b = this.other;
-    const level = a.fx.level();
-    const effect = transition(a.track, b.track, this.plan, this.lastEffect, this.target);
-    // A quiet breakdown has nothing to roll. Use the incoming beat instead.
-    if (!this.plan.nextEffect && level < 0.006 && effect.type === 'Beat roll')
-      effect.type = 'Filter rise';
-    effect.beat /= a.audio.playbackRate;
-    effect.duration = Math.min(
-      effect.duration,
-      (a.track.duration - a.audio.currentTime) / a.audio.playbackRate,
-    );
+    const ctx = this.sound.ctx;
+    const rate = a.audio.playbackRate;
+    const beat = 60 / (a.track.bpm * rate);
+    const remaining = (a.track.duration - a.audio.currentTime) / rate;
+    const effect = transition(a.track, b.track, this.plan, this.lastEffect, this.target, Math.random, {
+      level: this.measuredLevel ?? a.fx.level(),
+      stats: this.transitionStats,
+      rate,
+      remaining: Math.max(0, remaining - beat - 0.12),
+    });
     if (skip) effect.duration = Math.min(effect.duration, 1.3);
+    if (skip || instant || effect.duration < beat * 3) {
+      effect.type = 'Long blend';
+      effect.reason = skip ? 'Skipped' : 'Short exit';
+    }
+    b.audio.playbackRate = effect.match ? (a.track.bpm * rate) / b.track.bpm : 1;
     b.audio.currentTime = effect.cue;
-    if (effect.match) this.sound.sync(1 - this.active);
-    a.fx.prepare(effect);
-    b.fx.prepare(effect);
-    this.mix = { ...effect, skip, progress: 0, loading: true };
+    this.sound.cross(this.active, true);
+    const m = (this.mix = { ...effect, skip, progress: 0, loading: true });
     try {
       await b.audio.play();
     } catch (e) {
+      if (this.mix !== m) return;
       this.cancelMix();
       throw e;
     }
-    if (!this.mix) return;
-    this.mix.loading = false;
+    if (this.mix !== m) return;
+    m.loading = false;
     delete this.plan.nextEffect;
-    if (effect.type === 'Stutter drop') a.fx.chop(effect.duration, effect.beat);
-    if (instant || effect.duration < 0.3) this.finishMix();
-    else this.onchange();
+    if (instant || effect.duration < 0.3 || a.audio.ended) {
+      this.finishMix();
+      return;
+    }
+    // Start the incoming deck muted, then align its phrase to the next beat
+    // using the lead position *after* the browser finished starting playback.
+    const now = ctx.currentTime;
+    const grid = (a.audio.currentTime - a.track.phase) / rate;
+    const wait = skip ? 0.04 : Math.ceil((grid + 0.12) / beat) * beat - grid;
+    m.at = now + wait;
+    const preRoll = wait * b.audio.playbackRate;
+    const incomingBeat = 60 / b.track.bpm;
+    const offset = effect.cue - preRoll;
+    b.audio.currentTime = Math.max(
+      0,
+      offset + Math.max(0, Math.ceil(-offset / incomingBeat)) * incomingBeat,
+    );
+    a.fx.program(m, false);
+    b.fx.program(m, true);
+    scheduleGains(a.gain.gain, b.gain.gain, m);
+    this.onchange();
   }
   finishMix() {
     if (!this.mix) return;
@@ -510,9 +596,18 @@ export class Session {
       this.position / this.current.duration,
     );
     this.lastEffect = this.mix.type;
+    this.lastMix = {
+      type: this.mix.type,
+      context: this.mix.context,
+      from: this.current.title,
+      reason: this.mix.reason,
+      rated: false,
+    };
     this.history.push(this.current);
     this.history = this.history.slice(-200);
     this.active = 1 - this.active;
+    this.enteredAt = this.position;
+    this.measuredLevel = null;
     this.sound.cross(this.active);
     this.mix = null;
     this.deck.fx.reset();
@@ -521,6 +616,13 @@ export class Session {
     if (this.pins[0] === this.current) this.pins.shift();
     this.mark(this.current);
     this.newQueue();
+    this.onchange();
+  }
+  rateMix(liked) {
+    if (!this.lastMix || this.lastMix.rated) return;
+    rateTransition(this.transitionStats, this.lastMix, liked);
+    write('transitions', this.transitionStats);
+    this.lastMix.rated = true;
     this.onchange();
   }
   async poll() {
@@ -573,22 +675,19 @@ export class Session {
       if (now > this.pollAt) this.poll().catch((e) => this.failed(e));
       return;
     }
+    const sample = this.deck.fx.level();
+    this.measuredLevel = this.measuredLevel == null ? sample : 0.88 * this.measuredLevel + 0.12 * sample;
     if (this.mix) {
       const m = this.mix;
       if (m.loading) return;
-      const p = (m.progress = clamp(m.progress + dt / m.duration));
-      const fade = ['Beat roll', 'Stutter drop'].includes(m.type) ? clamp((p - 0.68) * 4) : p;
-      this.sound.cross(this.active ? 1 - fade : fade);
-      this.deck.fx.outgoing(m.type, p);
-      this.other.fx.incoming(m.type, p);
+      const p = (m.progress = clamp((this.sound.ctx.currentTime - m.at) / m.duration));
+      const fade = mixPosition(m.type, p, m.beat, m.duration);
+      // Audio automation runs independently. Only mirror the position for the UI.
+      this.sound.x = this.active ? 1 - fade : fade;
       if (p >= 1) this.finishMix();
     } else if (this.plan.auto && this.queue.length && !this.pending) {
-      const a = this.deck.audio,
-        beat = 60 / this.current.bpm;
-      const remaining = (this.current.duration - a.currentTime) / a.playbackRate;
-      const start = this.handoff;
-      const phase = ((((a.currentTime - this.current.phase) / beat) % 1) + 1) % 1;
-      if (a.currentTime >= start && (phase < 0.15 || a.currentTime >= start + beat || remaining < 0.5)) {
+      const a = this.deck.audio;
+      if (a.currentTime >= this.handoff - 0.25 * a.playbackRate) {
         this.pending = true;
         this.next()
           .catch((e) => this.failed(e))
@@ -599,6 +698,12 @@ export class Session {
   steer(text) {
     if (this.remote)
       throw Error('Start a new Spotify set to change styles. Live audio effects require local files.');
+    if (/quick (mix|cuts)|rapid (mix|cuts)|fast cuts|full tracks/i.test(text)) {
+      this.plan.quick = !/full tracks/i.test(text);
+      if (this.plan.quick) this.enteredAt = this.position;
+      this.replan();
+      return this.plan.quick ? 'Quick cuts · eight bars per track' : 'Full tracks';
+    }
     const effect = requestedEffect(text);
     if (effect) {
       if (this.mix) throw Error('Let the current transition finish, then request the next one.');
@@ -662,6 +767,9 @@ export class Session {
       elapsed: this.elapsed,
       energy: this.target,
       transition: this.mix?.type,
+      transitionReason: this.mix?.reason,
+      lastTransition: this.lastMix,
+      mixAt: this.handoff,
       current: compact(this.current),
       position: this.position,
       next: this.queue.map(compact),
@@ -708,6 +816,8 @@ export class Session {
         pause: () => this.pause(),
         skip: () => this.next(true),
         mix: () => this.next(),
+        like_transition: () => this.rateMix(true),
+        dislike_transition: () => this.rateMix(false),
         queue: () => this.enqueue(args.id),
         repeat: () => this.repeat(),
         like: () => this.feedback('like'),
