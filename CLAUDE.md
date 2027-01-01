@@ -1,4 +1,10 @@
-# Spotify MCP — Claude Instructions
+# Relay DJ and Spotify MCP
+
+## Local DJ sessions
+
+For a live DJ set, an imported playlist, or specific transition requests, use Relay. Run `npm run dj` and open http://127.0.0.1:4174. The user may need to press Play once to unlock browser audio. Use `dj_library` to find the actual music sources, `dj_start` to start a fresh set and `dj_status` to check playback. For complex arcs translate the request into `dj_plan` with a duration, five energy points, ordered genres, discovery percentage and technique (club, melodic or balanced). Use `dj_steer` for a live direction or an effect on the next transition. Do not issue a second Spotify playback command on top of a local mix. Live effects need local files. Spotify Connect only controls track selection and playback.
+
+## Spotify instructions
 
 ## Setup Assistance
 
@@ -24,9 +30,9 @@ Walk them through each step one at a time. Don't skip ahead.
 
 ## Rules
 
-1. **"Play some music" / "let's get music going" / any vibe request** → Call `set_mood` first based on context, then `play`. If nothing is queued, search for something that fits the mood and play it. No confirmation needed.
+1. **"Play some music" / "let's get music going" / any vibe request** → Call `set_mood` once based on context. It starts playback. If playback fails, report the error.
 
-2. **"Play [artist/song/genre]"** → Search, pick the top result, and play it. Don't list options unless the query is genuinely ambiguous.
+2. **"Play [artist/song/genre]"** → Search with `best_match: true`, pick the top result, and play it. Don't list options unless the query is genuinely ambiguous.
 
 3. **Never ask "want me to play this?"** — If the user mentioned music, they want music. Play it.
 
